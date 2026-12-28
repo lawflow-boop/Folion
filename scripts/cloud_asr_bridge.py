@@ -231,30 +231,69 @@ def build_xfyun_ws_url(app_id: str, api_key: str) -> str:
     return f"wss://rtasr.xfyun.cn/v1/ws?{params}"
 
 
-def parse_xfyun_result(data_str: str):
-    """Extract final sentence text and speaker role id (rl) from RTASR JSON payload."""
-    d = json.loads(data_str)
-    cn = d.get("cn", {})
-    st = cn.get("st", {})
-    # type == "0" means final confirmed sentence; "1" is interim partial
-    if str(st.get("type", "")) != "0":
+def _millis(value):
+    if isinstance(value, bool) or not str(value).isascii() or not str(value).isdigit():
         return None
-    words = []
-    role_counts = {}
+    return int(value) if len(str(value)) <= 12 else None
+
+
+def _timed(text, speaker, engine, start, end, words):
+    event = {"type": "utterance", "text": text, "speakerId": speaker, "engine": engine}
+    if start is not None and end is not None and start < end:
+        event.update(startMs=start, endMs=end)
+        if words and "".join(w[0] for w in words).strip() == text:
+            event["words"] = words
+    return event
+
+
+def parse_xfyun_result(data_str, previous=None):
+    """rl=0 continues the last speaker, including across final sentences."""
+    st = json.loads(data_str).get("cn", {}).get("st", {})
+    if str(st.get("type")) != "0":
+        return [], previous
+    start, end = _millis(st.get("bg")), _millis(st.get("ed"))
+    speaker = previous
+    groups = []
     for rt in st.get("rt", []):
-        for ws in rt.get("ws", []):
-            for cw in ws.get("cw", []):
-                w = cw.get("w", "")
-                if w:
-                    words.append(w)
-                rl = str(cw.get("rl", "")).strip()
-                if rl and rl != "0":
-                    role_counts[rl] = role_counts.get(rl, 0) + 1
-    text = "".join(words).strip()
-    if not text:
-        return None
-    speaker_rl = max(role_counts.items(), key=lambda kv: kv[1])[0] if role_counts else "1"
-    return text, f"xf-rl-{speaker_rl}"
+        for token in rt.get("ws", []):
+            choices = token.get("cw") or []
+            if not choices:
+                continue
+            word = choices[0]
+            role = _millis(word.get("rl", token.get("rl")))
+            if role:
+                speaker = "xf-rl-" + str(role)
+            value = word.get("w") or ""
+            if not value:
+                continue
+            frame = _millis(token.get("wb"))
+            offset = start + frame * 10 if start is not None and frame is not None else None
+            if not groups or groups[-1][0] != speaker:
+                groups.append((speaker, []))
+            groups[-1][1].append([value, offset])
+    events = []
+    for i, (role, words) in enumerate(groups):
+        left = words[0][1] if i else start
+        right = groups[i+1][1][0][1] if i+1 < len(groups) else end
+        text = "".join(w[0] for w in words).strip()
+        if text:
+            events.append(_timed(text, role, "xfyun", left, right, words))
+    return events, speaker
+
+
+def tingwu_sentence(payload, begin=None):
+    text = str(payload.get("result") or "").strip()
+    speaker = payload.get("speaker_id")
+    if speaker is None:
+        speaker = payload.get("speakerId")
+    speaker = str(speaker).strip() if speaker is not None else ""
+    words = [[str(w.get("text") or ""), _millis(w.get("startTime"))]
+             for w in (payload.get("words") or []) if isinstance(w, dict)]
+    start = _millis(payload.get("begin_time", payload.get("beginTime")))
+    if start is None:
+        start = begin if begin is not None else (words[0][1] if words else None)
+    return _timed(text, "tw-spk-" + speaker if speaker else None, "tingwu",
+                  start, _millis(payload.get("time")), words)
 
 
 def _xfyun_started(result):
@@ -322,6 +361,7 @@ def stream_xfyun():
     finishing = threading.Event()
 
     def reader():
+        previous = None
         try:
             while not stop_evt.is_set():
                 msg = ws.recv_message()
@@ -332,10 +372,9 @@ def stream_xfyun():
                 obj = json.loads(msg)
                 action = obj.get("action")
                 if action == "result":
-                    parsed = parse_xfyun_result(obj.get("data", "{}"))
-                    if parsed:
-                        text, spk = parsed
-                        emit({"type": "utterance", "text": text, "speakerId": spk, "engine": "xfyun"})
+                    events, previous = parse_xfyun_result(obj.get("data", "{}"), previous)
+                    for event in events:
+                        emit(event)
                 elif action == "error":
                     emit({"type": "error", "message": f"讯飞转写异常：{obj.get('desc') or obj.get('code')}"})
                     stop_evt.set()
@@ -574,6 +613,7 @@ def _push_tingwu(ws):
     finishing = threading.Event()
 
     def reader():
+        begins = {}
         try:
             while not stop_evt.is_set():
                 msg = ws.recv_message()
@@ -587,12 +627,16 @@ def _push_tingwu(ws):
                 if name == "TranscriptionCompleted":
                     stop_evt.set()
                     break
-                if name == "SentenceEnd":
-                    payload = obj.get("payload", {})
-                    text = str(payload.get("result", "")).strip()
-                    spk_raw = str(payload.get("speaker_id") or payload.get("speakerId") or "1").strip()
-                    if text:
-                        emit({"type": "utterance", "text": text, "speakerId": f"tw-spk-{spk_raw}", "engine": "tingwu"})
+                payload = obj.get("payload") or {}
+                index = payload.get("index")
+                if name == "SentenceBegin":
+                    if len(begins) >= 64:
+                        begins.clear()
+                    begins[index] = _millis(payload.get("time"))
+                elif name == "SentenceEnd":
+                    event = tingwu_sentence(payload, begins.pop(index, None))
+                    if event["text"]:
+                        emit(event)
                 elif name == "TaskFailed":
                     emit({"type": "error", "message": f"通义听悟转写失败：{hdr.get('status_text') or hdr.get('status')}"})
                     stop_evt.set()

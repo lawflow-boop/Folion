@@ -3133,7 +3133,7 @@ for (const scenario of ['denied','pending','switched-case','offline','stop-error
     backend.switchHearingToLocal=async id=>{if(id!==window.task)throw Error('stale');window.actions.push('local')};
     backend.stopHearingMicNative=async id=>{window.actions.push('stop');if(scenario==='stop-error')throw Error('模拟停止失败')};
   },scenario);
-  await click(page,'开启实时转写');
+  await click(page,'录音');
   const act=()=>page.evaluate(()=>window.actions);
   if(scenario==='denied'){
     await page.getByText(/无法开启麦克风/).first().waitFor();
@@ -3157,27 +3157,27 @@ for (const scenario of ['denied','pending','switched-case','offline','stop-error
       assert.deepEqual(await act(),[]);return;
     }
   }
-  await page.getByText('停止转写',{exact:true}).first().waitFor();
+  await page.getByText('停止录音',{exact:true}).first().waitFor();
   if(scenario==='stop-error'){
-    await click(page,'停止转写');
+    await click(page,'停止录音');
     await page.getByText(/未确认采音已停止/).first().waitFor();
-    assert.equal(await page.getByText('停止转写',{exact:true}).count(),1);return;
+    assert.equal(await page.getByText('停止录音',{exact:true}).count(),1);return;
   }
   if(scenario==='no-model'){
-    await click(page,'停止云端采音');
+    await page.getByTitle('录音选项').click();await click(page,'停止云端采音');
     await page.getByText(/未安装本机语音模型/).first().waitFor();
     assert.deepEqual(await act(),['start','stop']);return;
   }
   if(scenario==='offline'){
-    await click(page,'本场切到本机');
+    await page.getByTitle('录音选项').click();await click(page,'本场切到本机');
     await page.getByText(/本机离线识别转写中/).first().waitFor();
     await click(page,'知道了');
     assert.deepEqual(await act(),['start','local']);
     assert.equal((await read(page,h))[0].id,'s');
     assert.match(await page.locator('body').innerText(),/本机离线识别转写中/);
   }
-  await click(page,'停止转写');
-  await page.getByText('开启实时转写',{exact:true}).first().waitFor();
+  await click(page,'停止录音');
+  await page.getByText('录音',{exact:true}).first().waitFor();
   assert.equal((await act()).at(-1),'stop');
 });
 
@@ -3243,8 +3243,8 @@ test('review3 a late stop cannot create a hearing in the new case', async t=>{
     backend.prepareHearingMic=backend.startHearingMicNative=async()=>{};
     backend.stopHearingMicNative=()=>new Promise(resolve=>window.finishStop=resolve);
   });
-  await click(page,'开启实时转写');
-  await page.getByText('停止转写',{exact:true}).waitFor();
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
   await click(page,'新建庭审');
   await page.waitForFunction(()=>!!window.finishStop);
   await page.evaluate(()=>{delete window.__TAURI_INTERNALS__});
@@ -3272,4 +3272,185 @@ test('review3 interest copy uses the visible basis and rejects sub-fen amounts',
     value:{writeText:async text=>{window.copied=text}}}));
   await click(page,'复制分段明细');
   assert.match(await page.evaluate(()=>window.copied),/折合年化 6\.3%/);
+});
+
+test('beta4 answers directed requests independently of transcription and keeps sessions separate',async t=>{
+  const page=await open(t,{clearfolio_demo_cfg_v1:{initialized:true,aiEngine:'api',aiBaseUrl:'http://127.0.0.1:11434/v1',
+    aiModel:'fixture',hearingAsrEngine:'tingwu',tingwuAccessKeyId:'mock',tingwuAccessKeySecret:'mock',tingwuAppKey:'mock',
+    autoOcr:false,autoAnalyzeCase:false}});
+  await page.evaluate(async()=>{
+    const {backend}=await import('/src/lib/backend.ts');
+    window.queries=[];
+    backend.runPiQuery=async req=>{
+      window.queries.push(req.query);
+      return {verifiedText:'模拟建议'+window.queries.length,engine:'api:mock',cites:[]};
+    };
+    backend.getHearingEngineStatus=async()=>({activeModelId:'demo',models:[],asrBinaryReady:true});
+    backend.prepareHearingMic=backend.startHearingMicNative=backend.stopHearingMicNative=async()=>{};
+    backend.switchHearingToLocal=async()=>{window.switched=true};
+  });
+  await click(page,'庭审辅助');
+  const note=page.getByPlaceholder(/^也可手工补充/);
+  const type=async s=>{await note.fill(s);await note.press('Enter')};
+  await type('请被告说明付款情况。');
+  await click(page,'开启自动拟答');
+  await type('请原告举证。');
+  await type('请被告说明货款如何计算？');
+  await page.getByText('模拟建议1',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.queries.length),1);
+  assert.match(await page.evaluate(()=>window.queries[0]),/身份待核/);
+  await page.evaluate(()=>{window.__TAURI_INTERNALS__={invoke:async()=>null}});
+  await click(page,'录音');
+  await page.getByTitle('录音选项').click();await click(page,'本场切到本机');
+  await page.waitForFunction(()=>window.switched);
+  await page.getByText('自动拟答开',{exact:true}).waitFor();
+  await click(page,'停止录音');
+  await page.evaluate(()=>{delete window.__TAURI_INTERNALS__});
+  await click(page,'自动拟答开');
+  await page.getByText('立即拟答',{exact:true}).first().click();
+  await page.getByText('模拟建议2',{exact:true}).waitFor();
+  await click(page,'开启自动拟答');
+  await click(page,'新建庭审');
+  await page.getByText('开启自动拟答',{exact:true}).waitFor();
+  assert.equal(await page.getByText('模拟建议2',{exact:true}).count(),0);
+});
+
+test('beta4 one-click speaker confirmation affects only the selected cluster',async t=>{
+  const lines = ['v1','v2','v1'].map((clusterId,i)=>({
+    id:'row'+i, clusterId, text:'模拟发言'+i, time:'10:10', role:'other', speaker:clusterId==='v1'?'说话人 1：':'说话人 2：'
+  }));
+  const page=await open(t,{[h]:[{...session,lines}]});
+  await click(page,'庭审辅助');
+  await page.getByRole('button',{name:/说话人.*2/}).last().click();
+  await page.getByTitle('将本场「说话人 1」整组标为审判长').click();
+  await page.waitForFunction(k=>JSON.parse(localStorage[k])[0].lines[0].role==='judge',h);
+  assert.deepEqual((await read(page,h))[0].lines.map(l=>l.role),['judge','other','judge']);
+});
+
+for (const action of ['select','new','refused','pending','rapid','other-case']) {
+  test('recording control '+action, async t=>{
+    const page = await open(t,{[h]:[session,{...session,id:'next',title:'模拟第二场',lines:[]}]});
+    await click(page,'庭审辅助');
+    const pick = name=>page.getByText(name,{exact:true}).first();
+    const record = page.getByRole('button',{name:'录音',exact:true});
+    const stop = page.getByRole('button',{name:'停止录音',exact:true});
+    await page.evaluate(async action=>{
+      const {backend}=await import('/src/lib/backend.ts');
+      window.__TAURI_INTERNALS__={invoke:async()=>null};
+      window.calls=[];
+      backend.getHearingEngineStatus=async()=>({activeModelId:'ready',models:[],asrBinaryReady:true});
+      backend.prepareHearingMic=async()=>{
+        if(action==='pending'&&!window.grant)await new Promise(resolve=>window.grant=resolve);
+      };
+      backend.startHearingMicNative=async(...args)=>{
+        window.calls.push(['start',args[0],args[8]]);
+        window.device=args[6];
+      };
+      backend.stopHearingMicNative=async id=>{
+        if(id!==window.device)throw Error('incorrect task');
+        window.calls.push(['stop']);
+        if(action==='refused')throw Error('模拟停止失败');
+        if(action==='rapid'&&!window.finishStop)await new Promise(resolve=>window.finishStop=resolve);
+      };
+    },action);
+    await record.click();
+    if(action==='pending')await page.waitForFunction(()=>!!window.grant);
+    else await stop.waitFor();
+    assert.equal(await pick('本场切到本机').isVisible(), false);
+    if(action==='other-case'){
+      await switchCase(page,2);
+      await page.waitForFunction(()=>window.calls.length===2);
+      assert.deepEqual(await page.evaluate(()=>window.calls),[['start','s','local'],['stop']]);
+      return;
+    }
+    await pick(action==='new'?'新建庭审':'模拟第二场').click();
+    if(action==='refused'){
+      await page.getByText(/未确认采音已停止/).first().waitFor();
+      assert.ok(await stop.isVisible());
+      await page.getByText(/庭 审 笔 录.*示例/).first().waitFor();
+      return;
+    }
+    if(action==='rapid'){
+      await page.waitForFunction(()=>!!window.finishStop);
+      await pick('模拟第二场').click();
+      await page.evaluate(()=>window.finishStop());
+    }
+    if(action==='pending')await page.evaluate(()=>window.grant());
+    await record.waitFor();
+    const calls=()=>page.evaluate(()=>window.calls);
+    assert.deepEqual(await calls(),action==='pending'?[]:[['start','s','local'],['stop']]);
+    await record.click();
+    await stop.waitFor();
+    const events=await calls();
+    const id=action==='new'?(await read(page,h)).at(-1).id:'next';
+    assert.notEqual(id,'s');
+    assert.deepEqual(events.at(-1),['start',id,'local']);
+    await stop.click();
+  });
+}
+
+for (const action of ['switch-stop','start-stop-error','await-auth']) {
+  test('audit4 rapid navigation '+action,async t=>{
+    const page=await open(t,{[h]:[session,{...session,id:'next',title:'下一场',lines:[]}],
+      clearfolio_demo_cfg_v1:{initialized:true,aiEngine:'offline',autoOcr:false,autoAnalyzeCase:false,
+        hearingAsrEngine:'tingwu',tingwuAccessKeyId:'mock',tingwuAccessKeySecret:'mock',tingwuAppKey:'mock'}});
+    await click(page,'庭审辅助');
+    await page.evaluate(async action=>{
+      const {backend}=await import('/src/lib/backend.ts');
+      window.__TAURI_INTERNALS__={invoke:async()=>null};
+      window.calls=[];
+      backend.getHearingEngineStatus=async()=>({activeModelId:'ready',models:[],asrBinaryReady:true});
+      backend.prepareHearingMic=async()=>{
+        if(action==='await-auth'&&!window.grant)await new Promise(resolve=>window.grant=resolve);
+      };
+      backend.startHearingMicNative=async(...args)=>{
+        window.calls.push(args[0]);
+        if(action==='start-stop-error' && args[0]==='s')await new Promise(resolve=>window.finishStart=resolve);
+      };
+      backend.switchHearingToLocal=async()=>new Promise(resolve=>window.finishSwitch=resolve);
+      backend.stopHearingMicNative=async()=>{
+        window.calls.push('stop');
+        if(action==='start-stop-error')throw new Error('模拟停止未确认');
+      };
+    },action);
+    const rec=page.getByRole('button',{name:'录音',exact:true});
+    await rec.click();
+    if(action==='switch-stop'){
+      await page.getByText('停止录音',{exact:true}).waitFor();
+      await page.getByTitle('录音选项').click();await click(page,'本场切到本机');
+      await page.waitForFunction(()=>!!window.finishSwitch);
+    } else if(action==='await-auth'){
+      await page.waitForFunction(()=>!!window.grant);
+    } else {
+      await page.waitForFunction(()=>!!window.finishStart);
+    }
+    await click(page,'下一场');
+    if(action==='start-stop-error'){
+      await page.evaluate(()=>window.finishStart());
+      await page.getByText(/未确认采音已停止/).first().waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.calls),['s','stop']);
+      return;
+    }
+    await rec.waitFor({timeout:1500});
+    await rec.click();
+    if(action==='await-auth')await page.evaluate(()=>window.grant());
+    await page.waitForFunction(()=>window.calls.includes('next'),null,{timeout:1500});
+    if(action==='switch-stop')await page.evaluate(()=>window.finishSwitch());
+    await click(page,'停止录音');
+    assert.deepEqual(await page.evaluate(()=>window.calls),action==='await-auth'?['next','stop']:['s','stop','next','stop']);
+  });
+}
+
+test('audit4 correcting an ungrouped name cannot relabel a real voice group',async t=>{
+  const lines = ['','real-voice'].map((clusterId,i)=>({
+    id:'part-'+i,clusterId,text:'模拟发言'+i,time:'10:10',role:'other',speaker:'说话人 1：'
+  }));
+  const page=await open(t,{[h]:[{...session,lines}]});
+  await click(page,'庭审辅助');
+  await page.getByRole('button',{name:/说话人.*2/}).last().click();
+  await page.getByText('改身份',{exact:true}).first().click();
+  await page.getByRole('button',{name:'审判长',exact:true}).first().click();
+  await click(page,'确定');
+  await page.waitForFunction(k=>JSON.parse(localStorage[k])[0].lines[0].role==='judge',h);
+  assert.deepEqual((await read(page,h))[0].lines.map(l=>l.role),['judge','other']);
 });

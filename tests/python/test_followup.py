@@ -15,6 +15,33 @@ from scripts import docx_export, docx_redline as red, vault_archive as vault
 
 
 class HearingRegressionTests(unittest.TestCase):
+    def test_tingwu_missing_speaker_is_not_speaker_one(self):
+        event = bridge.tingwu_sentence({"result":"模拟问题", "time": 2050}, 125)
+        self.assertIsNone(event["speakerId"])
+        self.assertEqual((event["startMs"], event["endMs"]), (125, 2050))
+        for value in (0, "0", 1, "2"):
+            event = bridge.tingwu_sentence({"result":"发言", "speaker_id":value})
+            self.assertEqual(event["speakerId"], "tw-spk-" + str(value))
+
+    def test_tingwu_word_alignment_uses_absolute_timestamps(self):
+        event = bridge.tingwu_sentence({"result":"问答", "time":2800,
+            "words":[{"text":"问", "startTime":400},{"text":"答", "startTime":1600}]})
+        self.assertEqual(event["words"], [["问",400],["答",1600]])
+        self.assertEqual((event["startMs"],event["endMs"]), (400,2800))
+
+    def test_xfyun_role_changes_and_continuation(self):
+        def send(roles, previous=None):
+            words = [{"wb":i*50,"cw":[{"w":letter, "rl":role}]} for i,(letter,role) in enumerate(roles)]
+            return bridge.parse_xfyun_result(bridge.json.dumps({"cn":{"st":{
+                "bg":"200","ed":"2000","type":"0","rt":[{"ws":words}]}}}),previous)
+        events, last = send([("问",1),("？",0),("答",2)])
+        self.assertEqual([(x["text"],x["speakerId"]) for x in events],[("问？","xf-rl-1"),("答","xf-rl-2")])
+        self.assertEqual(events[0]["endMs"],1200)
+        self.assertEqual(events[1]["startMs"],1200)
+        self.assertEqual(send([("继续",0)],last)[0][0]["speakerId"],"xf-rl-2")
+        self.assertIsNone(send([("待核",0)])[0][0]["speakerId"])
+
+
     def test_old_backups_do_not_replace_local_voice_or_restore_raw_audio(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

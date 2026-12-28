@@ -1,6 +1,6 @@
 [package]
 name = "clearfolio"
-version = "1.0.0-beta.3"
+version = "1.0.0-beta.4"
 description = "Folion（案界）— 面向争议解决律师的本地案件工作台"
 authors = ["Folion Contributors"]
 license = "MIT OR Apache-2.0"
@@ -23,7 +23,6 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 cpal = "0.15"
-libloading = "0.8"
 
 # Keep host-side procedural macros loadable by macOS dyld during release builds.
 # These build tools are not shipped in the application.

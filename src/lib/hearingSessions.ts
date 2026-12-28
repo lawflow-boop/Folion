@@ -6,6 +6,7 @@ export type SpeakerRole = 'judge' | 'ours' | 'opposing' | 'other';
 export interface Utterance {
   id: string;
   clusterId?: string;
+  recordingId?: string;
   role: SpeakerRole;
   speaker: string;
   matchReason?: string;

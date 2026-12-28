@@ -101,6 +101,7 @@ pub(super) struct Bridge {
     pub events: Receiver<CloudEvent>,
     pub ready: bool,
     pub since: Instant,
+    pub audio: Arc<Mutex<turns::Window>>,
 }
 
 impl Bridge {
@@ -112,11 +113,13 @@ impl Bridge {
             .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
         let stdout = child.stdout.take().ok_or("无法读取云端转写结果")?;
         let (tx, events) = channel();
-        Ok((Self { child: Some(child), input, events, ready: false, since: Instant::now() }, tx, stdout))
+        Ok((Self { child: Some(child), input, events, audio: Arc::default(), ready: false, since: Instant::now() }, tx, stdout))
     }
 
     pub fn send(&mut self, task: &Control, pcm: &[u8]) -> Result<(), String> {
         if task.wants_local() || !self.ready { return Err("已停止向云端推送音频".into()); }
+        // Publish timestamps before any callback can race the write.
+        self.audio.lock().map_err(|_| "本机分人缓存异常")?.append(pcm);
         self.input.write_all(pcm).map_err(|_| "云端音频发送失败，请核对切换前后的笔录".into())
     }
 }

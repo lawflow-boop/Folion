@@ -236,9 +236,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             }
           }
         );
-        unlistenMic = await listen<{ elapsedSec: number; level: number }>(
+        unlistenMic = await listen<{ elapsedSec: number; level: number; taskId: string | null }>(
           'clearfolio://mic-level',
           (ev) => {
+            if (ev.payload.taskId != null) return;
             setEnrollProgressSec(ev.payload.elapsedSec);
             setEnrollLevel(ev.payload.level);
           }
@@ -2236,7 +2237,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       庭审实时转写与说话人区分引擎
                     </div>
                     <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-                      默认使用本机识别。云端断线时，有可用模型会切回本机；否则停止采音并提示。
+                      建议下载 Whisper 和 CAM++。云端断线时，有可用模型会切回本机，否则停止采音。转写和拟答分别控制，切换转写引擎不会关闭已开启的联网拟答。
                       {liveStatus && <strong className="mt-1 block">当前任务：{liveStatus}。选择本机立即生效，选择云端在下次启动时生效。没有本机模型时，切回本机会停止采音。</strong>}
                     </p>
                   </div>
@@ -2257,7 +2258,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {
                           id: 'xfyun',
                           title: '科大讯飞 · RTASR',
-                          desc: '方言与法律词最强 · 仅需 AppID + APIKey',
+                          desc: '云端实时识别 · 需要 AppID 和 APIKey',
                         },
                       ] as const
                     ).map((opt) => {

@@ -40,10 +40,10 @@ const MODEL_SPECS: &[(&str, &str, &str, u64, &str)] = &[
     ),
     (
         "campp-zh-cn",
-        "达摩院 CAM++ 神经声纹模型（区分音色与男女声 · 必装）",
+        "CAM++ 说话人分离模型（推荐）",
         "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
         27,
-        "阿里达摩院开源中文 3D-Speaker 512 维神经声纹模型，精准区分男女声、不同音色与座位距离（仅 27 MB）",
+        "按音色区分不同发言人，适用于本机和带时间戳的云端转写。多人重叠时请人工核对。",
     ),
 ];
 
@@ -101,6 +101,9 @@ struct TempSpeakerCluster {
     role: String, // "judge" | "ours" | "opposing" | "other"
     embedding: Vec<f32>,
     sample_count: usize,
+    // Relative mic level before gain, never an estimate in metres.
+    level_db: Option<f32>,
+    heard: std::time::Instant,
     manually_labeled: bool,
 }
 
@@ -171,7 +174,17 @@ fn find_asr_binary(app: &AppHandle) -> Option<(PathBuf, PathBuf)> {
 
 // Device release precedes the final transcription. Keep the model in use
 // until the worker has drained its queue, including across app processes.
-fn model_lease(dir: &Path, exclusive: bool) -> Result<fs::File, String> {
+struct ModelLease(fs::File);
+
+impl Drop for ModelLease {
+    fn drop(&mut self) {
+        // An inherited/duplicated descriptor can survive this handle closing.
+        // Release this open file's lock explicitly when the worker finishes.
+        let _ = self.0.unlock();
+    }
+}
+
+fn model_lease(dir: &Path, exclusive: bool) -> Result<ModelLease, String> {
     let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(dir.join(".asr-use.lock")).map_err(|e| format!("模型使用状态检查失败：{e}"))?;
     if exclusive {
@@ -179,7 +192,7 @@ fn model_lease(dir: &Path, exclusive: bool) -> Result<fs::File, String> {
     } else {
         file.try_lock_shared().map_err(|_| "正在更新模型，请稍后重试")?;
     }
-    Ok(file)
+    Ok(ModelLease(file))
 }
 
 #[test]
@@ -191,6 +204,7 @@ fn model_cannot_be_removed_during_transcription_tail() {
     assert!(model_lease(&dir, true).is_err());
     drop(import);
     assert!(model_lease(&dir, true).is_err());
+    let _duplicate = tail.0.try_clone().unwrap();
     drop(tail);
     let removal = model_lease(&dir, true).unwrap();
     assert!(model_lease(&dir, false).is_err());
@@ -214,177 +228,108 @@ fn pick_active_model(models_dir: &Path) -> Option<(String, PathBuf)> {
 
 // ========== Real Neural Speaker Embedding Engine (sherpa-onnx + Alibaba DAMO 3D-Speaker CAM++ 512-dim) ==========
 
-#[repr(C)]
-struct SherpaSpeakerConfig {
-    model: *const std::ffi::c_char,
-    num_threads: i32,
-    debug: i32,
-    provider: *const std::ffi::c_char,
+// The hardened GUI cannot load ad-hoc signed dylibs directly. Run the bundled
+// encoder in its own process, reusing its model across frames.
+struct SpeakerWorker {
+    child: std::process::Child,
+    pipe: std::os::unix::net::UnixStream,
+    model: PathBuf,
+    binary: PathBuf,
+    modified: std::time::SystemTime,
 }
 
-type FnCreateExtractor = unsafe extern "C" fn(*const SherpaSpeakerConfig) -> *const std::ffi::c_void;
-type FnDestroyExtractor = unsafe extern "C" fn(*const std::ffi::c_void);
-type FnExtractorDim = unsafe extern "C" fn(*const std::ffi::c_void) -> i32;
-type FnCreateStream = unsafe extern "C" fn(*const std::ffi::c_void) -> *const std::ffi::c_void;
-type FnDestroyStream = unsafe extern "C" fn(*const std::ffi::c_void);
-type FnAcceptWaveform = unsafe extern "C" fn(*const std::ffi::c_void, i32, *const f32, i32);
-type FnInputFinished = unsafe extern "C" fn(*const std::ffi::c_void);
-type FnIsReady = unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> i32;
-type FnComputeEmbedding = unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void) -> *const f32;
-type FnDestroyEmbedding = unsafe extern "C" fn(*const f32);
-
-struct CachedSherpaExtractor {
-    _lib: libloading::Library,
-    extractor: *const std::ffi::c_void,
-    dim: usize,
-    fn_create_stream: FnCreateStream,
-    fn_destroy_stream: FnDestroyStream,
-    fn_accept_waveform: FnAcceptWaveform,
-    fn_input_finished: FnInputFinished,
-    fn_is_ready: FnIsReady,
-    fn_compute: FnComputeEmbedding,
-    fn_destroy_embedding: FnDestroyEmbedding,
-    fn_destroy_extractor: FnDestroyExtractor,
-}
-
-unsafe impl Send for CachedSherpaExtractor {}
-
-impl Drop for CachedSherpaExtractor {
+impl Drop for SpeakerWorker {
     fn drop(&mut self) {
-        if !self.extractor.is_null() {
-            unsafe { (self.fn_destroy_extractor)(self.extractor) };
-        }
+        let _ = self.pipe.shutdown(std::net::Shutdown::Both);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-static SHERPA_EXTRACTOR: OnceLock<Mutex<Option<CachedSherpaExtractor>>> = OnceLock::new();
+static SPEAKER_WORKER: Mutex<Option<SpeakerWorker>> = Mutex::new(None);
 
-fn find_sherpa_c_api_dylib(app: &AppHandle) -> Option<PathBuf> {
-    if let Ok(res_dir) = app.path().resource_dir() {
-        for sub in [
-            "resources/asr/libsherpa-onnx-c-api.dylib",
-            "asr/libsherpa-onnx-c-api.dylib",
-        ] {
-            let cand = res_dir.join(sub);
-            if cand.exists() {
-                return Some(cand);
-            }
-        }
+fn speaker_binary(app: &AppHandle) -> Option<PathBuf> {
+    let root = app.path().resource_dir().ok()?;
+    for relative in ["resources/asr/folion-speaker", "asr/folion-speaker"] {
+        let candidate = root.join(relative);
+        if candidate.is_file() { return Some(candidate); }
     }
     #[cfg(debug_assertions)]
-    {
-        let dev_cand =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/asr/libsherpa-onnx-c-api.dylib");
-        if dev_cand.exists() {
-            return Some(dev_cand);
-        }
-    }
+    return Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/asr/folion-speaker"));
+    #[cfg(not(debug_assertions))]
     None
 }
 
-fn extract_neural_speaker_embedding(
-    app: &AppHandle,
-    samples: &[f32],
-    sample_rate: u32,
-) -> Option<Vec<f32>> {
-    if samples.len() < (sample_rate as usize) / 3 {
-        return None;
+impl SpeakerWorker {
+    fn launch(model: &Path, binary: &Path, modified: std::time::SystemTime) -> std::io::Result<Self> {
+        use std::os::fd::OwnedFd;
+        use std::time::Duration;
+        let (pipe, child_pipe) = std::os::unix::net::UnixStream::pair()?;
+        pipe.set_write_timeout(Some(Duration::from_secs(3)))?;
+        pipe.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let child = Command::new(binary).arg(model)
+            .stdin(Stdio::from(OwnedFd::from(child_pipe.try_clone()?)))
+            .stdout(Stdio::from(OwnedFd::from(child_pipe)))
+            .stderr(Stdio::null()).spawn()?;
+        Ok(Self { child, pipe, model: model.into(), binary: binary.into(), modified })
     }
+
+    fn encode(&mut self, samples: &[f32], rate: u32) -> std::io::Result<Option<Vec<f32>>> {
+        use std::io::Write;
+        let mut input = Vec::with_capacity(8 + samples.len() * 4);
+        input.extend_from_slice(&rate.to_le_bytes());
+        input.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        for sample in samples { input.extend_from_slice(&sample.to_le_bytes()); }
+        self.pipe.write_all(&input)?;
+        let mut header = [0; 4];
+        self.pipe.read_exact(&mut header)?;
+        let n = u32::from_le_bytes(header) as usize;
+        if n == 0 { return Ok(None); }
+        if !(128..=4096).contains(&n) { return Err(std::io::ErrorKind::InvalidData.into()); }
+        let mut bytes = vec![0; n * 4];
+        self.pipe.read_exact(&mut bytes)?;
+        let mut v: Vec<_> = bytes.chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
+        let norm = v.iter().map(|x| x*x).sum::<f32>().sqrt();
+        if !norm.is_finite() || norm < 1e-6 { return Ok(None); }
+        for x in &mut v { *x /= norm; }
+        Ok(Some(v))
+    }
+}
+
+fn extract_neural_speaker_embedding(app: &AppHandle, samples: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
     let model_path = models_asr_dir().ok()?.join(SPEAKER_MODEL_FILENAME);
-    if !model_path.exists() || fs::metadata(&model_path).map(|m| m.len() < 5_000_000).unwrap_or(true) {
-        return None;
-    }
+    neural_embedding(&model_path, &speaker_binary(app)?, samples, sample_rate)
+}
 
-    let slot = SHERPA_EXTRACTOR.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().ok()?;
-
-    if guard.is_none() {
-        let dylib_path = find_sherpa_c_api_dylib(app)?;
-        unsafe {
-            let lib = libloading::Library::new(&dylib_path).ok()?;
-            let fn_create: FnCreateExtractor = *lib.get(b"SherpaOnnxCreateSpeakerEmbeddingExtractor\0").ok()?;
-            let fn_destroy_extractor: FnDestroyExtractor = *lib.get(b"SherpaOnnxDestroySpeakerEmbeddingExtractor\0").ok()?;
-            let fn_dim: FnExtractorDim = *lib.get(b"SherpaOnnxSpeakerEmbeddingExtractorDim\0").ok()?;
-            let fn_create_stream: FnCreateStream = *lib.get(b"SherpaOnnxSpeakerEmbeddingExtractorCreateStream\0").ok()?;
-            let fn_destroy_stream: FnDestroyStream = *lib.get(b"SherpaOnnxDestroyOnlineStream\0").ok()?;
-            let fn_accept_waveform: FnAcceptWaveform = *lib.get(b"SherpaOnnxOnlineStreamAcceptWaveform\0").ok()?;
-            let fn_input_finished: FnInputFinished = *lib.get(b"SherpaOnnxOnlineStreamInputFinished\0").ok()?;
-            let fn_is_ready: FnIsReady = *lib.get(b"SherpaOnnxSpeakerEmbeddingExtractorIsReady\0").ok()?;
-            let fn_compute: FnComputeEmbedding = *lib.get(b"SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding\0").ok()?;
-            let fn_destroy_embedding: FnDestroyEmbedding = *lib.get(b"SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding\0").ok()?;
-
-            let c_model = std::ffi::CString::new(model_path.to_string_lossy().as_bytes()).ok()?;
-            let c_provider = std::ffi::CString::new("cpu").ok()?;
-            let cfg = SherpaSpeakerConfig {
-                model: c_model.as_ptr(),
-                num_threads: 4,
-                debug: 0,
-                provider: c_provider.as_ptr(),
-            };
-            let extractor = fn_create(&cfg);
-            if extractor.is_null() {
+fn neural_embedding(model: &Path, binary: &Path, samples: &[f32], rate: u32) -> Option<Vec<f32>> {
+    if rate == 0 || samples.len() < rate as usize / 6 { return None; }
+    let span = turns::voice_span(samples);
+    let prepared = turns::prepare(span, rate as usize / 2)?;
+    let samples = prepared.as_ref();
+    let modified = model.metadata().ok()?.modified().ok()?;
+    let mut guard = SPEAKER_WORKER.lock().ok()?;
+    let reusable = guard.as_mut().is_some_and(|w| {
+        w.model == model && w.binary == binary && w.modified == modified
+            && matches!(w.child.try_wait(), Ok(None))
+    });
+    if reusable {
+        // A process can exit between try_wait and read. Retry this same
+        // buffer once with a fresh worker, never an unrelated next utterance.
+        match guard.as_mut()?.encode(samples, rate) {
+            Ok(result) => return result,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                *guard = None;
                 return None;
             }
-            let dim = fn_dim(extractor).max(0) as usize;
-            if dim == 0 {
-                fn_destroy_extractor(extractor);
-                return None;
-            }
-            *guard = Some(CachedSherpaExtractor {
-                _lib: lib,
-                extractor,
-                dim,
-                fn_create_stream,
-                fn_destroy_stream,
-                fn_accept_waveform,
-                fn_input_finished,
-                fn_is_ready,
-                fn_compute,
-                fn_destroy_embedding,
-                fn_destroy_extractor,
-            });
+            Err(_) => {}
         }
     }
-
-    let eng = guard.as_ref()?;
-    unsafe {
-        let stream = (eng.fn_create_stream)(eng.extractor);
-        if stream.is_null() {
-            return None;
-        }
-        (eng.fn_accept_waveform)(
-            stream,
-            sample_rate as i32,
-            samples.as_ptr(),
-            samples.len() as i32,
-        );
-        (eng.fn_input_finished)(stream);
-        let ready = (eng.fn_is_ready)(eng.extractor, stream);
-        let out = if ready != 0 {
-            let ptr = (eng.fn_compute)(eng.extractor, stream);
-            if !ptr.is_null() {
-                let raw = std::slice::from_raw_parts(ptr, eng.dim);
-                let mut vec = raw.to_vec();
-                (eng.fn_destroy_embedding)(ptr);
-                // L2 normalize for exact cosine similarity
-                let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-                if norm > 1e-6 {
-                    for v in &mut vec {
-                        *v /= norm;
-                    }
-                    Some(vec)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        (eng.fn_destroy_stream)(stream);
-        out
-    }
+    *guard = None;
+    let mut worker = SpeakerWorker::launch(model, binary, modified).ok()?;
+    let result = worker.encode(samples, rate).ok()?;
+    *guard = Some(worker);
+    result
 }
 
 fn extract_best_speaker_embedding(app: &AppHandle, samples: &[f32], sample_rate: u32) -> (Vec<f32>, bool) {
@@ -474,18 +419,54 @@ fn parse_wav_pcm16(wav: &[u8]) -> Result<(Vec<f32>, u32), String> {
     if raw.len() % frame_bytes != 0 {
         return Err("WAV 末帧不完整，请核对音频文件".into());
     }
-    let num_frames = raw.len() / frame_bytes;
-    let mut samples = Vec::with_capacity(num_frames);
-    for i in 0..num_frames {
-        let mut acc = 0.0f32;
-        for c in 0..ch {
-            let off = i * frame_bytes + c * 2;
-            let s = i16::from_le_bytes([raw[off], raw[off + 1]]) as f32 / 32768.0;
-            acc += s;
-        }
-        samples.push(acc / ch as f32);
-    }
+    let samples = mix_channels(raw.len()/2, ch, |idx| {
+        let offset = 2*idx;
+        i16::from_le_bytes([raw[offset], raw[offset+1]]) as f32 / 32768.0
+    });
     Ok((samples, sample_rate))
+}
+
+// Some stereo inputs present opposite polarities. Averaging such a signal
+// erases real speech. In that case use one channel for the whole buffer,
+// never flip polarity per sample. Preserve the normal mix for independent mics.
+fn mix_channels(len: usize, channels: usize, sample: impl Fn(usize) -> f32) -> Vec<f32> {
+    let channels = channels.max(1);
+    let mut result = Vec::with_capacity(len / channels);
+    let mut input_energy = 0.;
+    let mut mixed_energy = 0.;
+    for frame in 0..len / channels {
+        let mut total = 0.;
+        for channel in 0..channels {
+            let v = sample(frame * channels + channel);
+            if v.is_finite() {
+                total += v;
+                input_energy += v*v;
+            }
+        }
+        let mean = total / channels as f32;
+        mixed_energy += mean*mean;
+        result.push(mean);
+    }
+    if channels == 2 && result.len() >= 32 && mixed_energy < input_energy * 0.008 {
+        for (i, value) in result.iter_mut().enumerate() {
+            let first = sample(i*2);
+            if first.is_finite() { *value = first; }
+        }
+    }
+    result
+}
+
+#[test]
+fn audit4_opposite_polarity_stereo_preserves_voice_without_dropping_normal_channels() {
+    let left = |i:usize| if i % 2 == 0 { 0.2_f32 } else { -0.2 };
+    for ratio in [-1., -0.97, 0., 0.6, 1.] {
+        let stereo = mix_channels(256, 2, |i| left(i/2) * if i%2==0 { 1. } else { ratio });
+        assert_eq!(stereo.len(), 128);
+        let gain = if ratio < -0.9 { 1. } else { (1.+ratio)/2. };
+        for (i,x) in stereo.iter().enumerate() { assert!((*x-left(i)*gain).abs() < 1e-5); }
+    }
+    assert_eq!(mix_channels(64, 2, |i| if i%2==0 {0.} else {0.5}), vec![0.25;32]);
+    assert_eq!(mix_channels(4, 1, left), vec![0.2,-0.2,0.2,-0.2]);
 }
 
 fn rms_energy(samples: &[f32]) -> f32 {
@@ -795,8 +776,7 @@ fn run_whisper_on_wav(
         .map(|l| l.trim())
         .filter(|l| {
             !l.is_empty()
-                && !l.starts_with('[')
-                && !l.starts_with('(')
+                && !matches!(*l, "[音乐]" | "(音乐)" | "[空白]" | "(空白)" | "[静音]" | "[BLANK_AUDIO]" | "[MUSIC]")
                 && *l != "谢谢观看"
                 && *l != "请不吝点赞"
         })
@@ -990,6 +970,9 @@ pub fn delete_asr_model(model_id: String) -> Result<(), String> {
     let models_dir = models_asr_dir()?;
     let _exclusive = model_lease(&models_dir, true)?;
     let p = models_dir.join(spec.2);
+    if spec.2 == SPEAKER_MODEL_FILENAME {
+        *SPEAKER_WORKER.lock().map_err(|_| "声纹程序正在退出，请重试")? = None;
+    }
     if p.exists() {
         fs::remove_file(p).map_err(|e| format!("删除模型失败: {e}"))?;
     }
@@ -1060,6 +1043,41 @@ pub struct HearingUtteranceResult {
     pub task_id: Option<String>,
 }
 
+#[test]
+fn speaker_continuity_needs_timbre_and_cannot_depend_on_loudness_alone() {
+    let session = Uuid::new_v4().to_string();
+    let identify = |sim: f32, level: f32| {
+        let mut vector = vec![0.; 192];
+        vector[0] = sim;
+        vector[1] = (1.-sim*sim).sqrt();
+        assign_speaker_for_chunk(&session, vector, (&vec![level;16000],16000),
+            "模拟发言", "", "", "", "原告").0
+    };
+    let a = identify(1., 0.04);
+    assert_eq!(a, identify(0.43, 0.035));
+    assert_eq!(a, identify(0.95, 0.002));
+    assert_ne!(a, identify(0.1, 0.002));
+}
+
+#[test]
+fn audit4_cached_enrollment_cannot_authorize_an_ordinary_match() {
+    let session = Uuid::new_v4().to_string();
+    let mut vector = vec![0.; 192];
+    vector[0] = 1.;
+    {
+        let mut map = clusters_map().lock().unwrap();
+        session_clusters(&mut map, &session).push(TempSpeakerCluster {
+            cluster_id: "ours-vp".into(), label: "模拟我方".into(), role: "ours".into(),
+            embedding: vector.clone(), sample_count: 1, level_db: Some(-20.),
+            heard: std::time::Instant::now(), manually_labeled: false,
+        });
+    }
+    let (key, _, role, _, _) = assign_speaker_for_chunk(&session, vector, (&[0.1;16000],16000),
+        "模拟发言", "", "", "", "原告");
+    assert_ne!(key, "ours-vp");
+    assert_ne!(role, "ours");
+}
+
 fn assign_speaker_for_chunk(
     session_id: &str,
     embedding: Vec<f32>,
@@ -1071,12 +1089,16 @@ fn assign_speaker_for_chunk(
     our_role: &str,
 ) -> (String, String, String, String, Option<(String, String, String)>) {
     let is_neural = embedding.len() >= 128;
-    // Calibrated thresholds: 512-dim CAM++ neural embeddings separate male/female & different voices cleanly at 0.50-0.58
+    // Cosine thresholds for the installed speaker encoder and legacy profiles.
     let vp_threshold = if is_neural { 0.58 } else { 0.87 };
-    let cluster_threshold = if is_neural { 0.50 } else { 0.84 };
+    let level = turns::level(audio.0);
+    let level_db = (level > 0.).then(|| 20. * level.log10());
+    let now = std::time::Instant::now();
 
     // 1. Check voluntary registered our-side voiceprint first
-    let my_vp = voiceprint::load().ok().and_then(|(vp, _)| vp);
+    // Keep a registration change from racing its in-memory label.
+    let enrollment = voiceprint::WRITE.lock().ok();
+    let my_vp = enrollment.as_ref().and_then(|_| voiceprint::load().ok()?.0);
     if let Some(vp) = my_vp {
         let legacy = (is_neural && vp.embedding.len() == 32)
             .then(|| extract_voiceprint_embedding(audio.0, audio.1));
@@ -1085,6 +1107,21 @@ fn assign_speaker_for_chunk(
             let vp_threshold = if legacy.is_some() { 0.87 } else { vp_threshold };
             let sim = cosine_similarity(probe, &vp.embedding);
             if sim >= vp_threshold && !is_judge_utterance(text) {
+                let mut map = clusters_map().lock().unwrap_or_else(|err| err.into_inner());
+                let list = session_clusters(&mut map, session_id);
+                if let Some(c) = list.iter().find(|c| c.cluster_id == "ours-vp" && c.manually_labeled) {
+                    return (c.cluster_id.clone(), c.label.clone(), c.role.clone(), "人工更正".into(), None);
+                }
+                if let Some(c) = list.iter_mut().find(|c| c.cluster_id == "ours-vp") {
+                    c.heard = now;
+                    c.level_db = level_db;
+                    // Never add enrolled audio to ordinary speaker matching.
+                } else {
+                    list.push(TempSpeakerCluster {
+                        cluster_id: "ours-vp".into(), label: vp.label.clone(), role: "ours".into(),
+                        embedding: Vec::new(), sample_count: 1, level_db, heard: now, manually_labeled: false,
+                    });
+                }
                 return (
                     "ours-vp".into(),
                     vp.label,
@@ -1100,44 +1137,63 @@ fn assign_speaker_for_chunk(
         }
     }
 
+    drop(enrollment);
+
     // 2. Match or create ephemeral session cluster (never stored cross-case!)
     let mut map = clusters_map().lock().unwrap_or_else(|err| err.into_inner());
     let list = session_clusters(&mut map, session_id);
 
+    let recent = list.iter().enumerate().filter(|(_, c)| c.cluster_id != "ours-vp")
+        .max_by_key(|(_, c)| c.heard)
+        .filter(|(_, c)| now.saturating_duration_since(c.heard).as_secs() < 15)
+        .map(|(i, _)| i);
     let mut best_idx: Option<(usize, f32)> = None;
     for (i, c) in list.iter().enumerate() {
-        if c.embedding.len() != embedding.len() {
+        if c.cluster_id == "ours-vp" || c.embedding.len() != embedding.len() {
             continue;
         }
         let sim = cosine_similarity(&embedding, &c.embedding);
-        if sim >= cluster_threshold && best_idx.map(|b| sim > b.1).unwrap_or(true) {
+        // A similar apparent distance may support continuity only for an
+        // already similar voice. A clear match survives microphone movement.
+        let nearby = level_db.zip(c.level_db).is_some_and(|(a,b)| (a-b).abs() < 8.0);
+        let exchange = (c.role == "judge" && judicial_call(prev_text).is_some())
+            || (c.role != "judge" && is_judge_utterance(text));
+        let threshold = if !is_neural { 0.84 }
+            else if recent == Some(i) && nearby && !exchange { 0.40 }
+            else { 0.50 };
+        if sim >= threshold && best_idx.map(|b| sim > b.1).unwrap_or(true) {
             best_idx = Some((i, sim));
         }
     }
 
-    let idx = if let Some((i, _)) = best_idx {
+    let idx = if let Some((i, similarity)) = best_idx {
         // Running average update of cluster centroid
         let c = &mut list[i];
-        let n = c.sample_count as f32;
-        for (cv, ev) in c.embedding.iter_mut().zip(embedding.iter()) {
-            *cv = (*cv * n + *ev) / (n + 1.0);
-        }
-        let norm: f32 = c.embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm > 1e-6 {
-            for cv in &mut c.embedding {
-                *cv /= norm;
+        c.heard = now;
+        // Borderline continuations must not gradually change the group identity.
+        if similarity >= 0.50 {
+            c.level_db = level_db;
+            let n = c.sample_count as f32;
+            for (cv, ev) in c.embedding.iter_mut().zip(embedding.iter()) {
+                *cv = (*cv * n + *ev) / (n + 1.0);
             }
+            let norm: f32 = c.embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if norm > 1e-6 {
+                for cv in &mut c.embedding {
+                    *cv /= norm;
+                }
+            }
+            c.sample_count += 1;
         }
-        c.sample_count += 1;
         i
     } else {
         let num = list.len() + 1;
         list.push(TempSpeakerCluster {
-            cluster_id: format!("spk-{}", num),
+            cluster_id: format!("spk-{}-{num}", Uuid::new_v4()),
             label: format!("说话人 {}", num),
             role: "other".into(),
             embedding,
-            sample_count: 1,
+            sample_count: 1, level_db, heard: now,
             manually_labeled: false,
         });
         list.len() - 1
@@ -1145,7 +1201,9 @@ fn assign_speaker_for_chunk(
 
     // 3. Semantic identification (Judge opening phrases / Party roll-call)
     let mut relabel = None;
-    let mut reason = "本场声纹聚类".to_string();
+    let mut reason = if !is_neural { "基础音色匹配 · 待核对" }
+        else if best_idx.is_some_and(|(_, score)| score < 0.50) { "音色相近 · 参考收音强度续接" }
+        else { "本机 CAM++ 分人" }.to_string();
     if let Some((sem_label, sem_role)) =
         infer_role_from_semantics(text, prev_speaker_role, prev_text, opposing_party, our_role)
     {
@@ -1190,7 +1248,7 @@ pub async fn transcribe_hearing_chunk(
         let wav = decode_base64(&req.wav_base64)?;
         let (samples, sr) = parse_wav_pcm16(&wav)?;
         // Skip silent chunks cleanly so Whisper never hallucinates
-        if rms_energy(&samples) < 0.008 {
+        if !turns::signal(&samples) {
             return Ok(HearingUtteranceResult {
                 skipped: true,
                 text: String::new(),
@@ -1211,7 +1269,8 @@ pub async fn transcribe_hearing_chunk(
         fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
         let wav_path = tmp_dir.join(format!("chunk_{}.wav", Uuid::new_v4()));
         let cleanup = TemporaryWav(&wav_path);
-        fs::write(&wav_path, &wav).map_err(|e| e.to_string())?;
+        let prepared = turns::prepare(&samples, sr as usize).ok_or("音频数据为空")?;
+        write_pcm16_wav(&prepared, sr, &wav_path)?;
 
         let text = run_whisper_on_wav(&app, &model_path, &wav_path, None);
         drop(cleanup);
@@ -1279,9 +1338,10 @@ pub fn relabel_hearing_cluster(
             c.label = new_label;
             c.role = new_role;
             c.manually_labeled = true;
+            return Ok(());
         }
     }
-    Ok(())
+    Err("本场实时声纹已失效".into())
 }
 
 // Used only for generated paths in the private ASR scratch directory.
@@ -1325,11 +1385,7 @@ fn write_pcm16_wav(samples: &[f32], sample_rate: u32, path: &Path) -> Result<(),
 }
 
 fn live_recognizer_input(samples: &[f32]) -> Option<std::borrow::Cow<'_, [f32]>> {
-    if samples.is_empty() || rms_energy(samples) < 0.004 { return None; }
-    if samples.len() >= 16000 { return Some(std::borrow::Cow::Borrowed(samples)); }
-    let mut input = samples.to_vec();
-    input.resize(16000, 0.0);
-    Some(std::borrow::Cow::Owned(input))
+    turns::prepare(samples, 16000)
 }
 
 #[test]
@@ -1344,37 +1400,53 @@ fn short_live_tail_is_padded_only_for_recognition() {
 
 // Resolve all speech segments before changing speaker clusters. Positions refer
 // to the original recording, including silence and unrecognized intervals.
-fn collect_import_segments(
+fn collect_import_turns(
     samples: &[f32],
     sr: u32,
+    mut boundaries: impl FnMut(&[f32]) -> Vec<usize>,
     mut recognize: impl FnMut(usize, &[f32]) -> Result<String, String>,
-) -> Result<Vec<(usize, String)>, String> {
+) -> Result<Vec<(std::ops::Range<usize>, String)>, String> {
     let mut segments = Vec::new();
     let segment_len = (sr as usize).checked_mul(12).filter(|len| *len > 0)
         .ok_or("录音采样率无效")?;
-    for (idx, chunk) in samples.chunks(segment_len).enumerate() {
-        if rms_energy(chunk) < 0.008 {
-            continue;
-        }
-        // Test energy on real samples first. Pad only the recognizer input,
-        // leaving time offsets and speaker embeddings on the original signal.
-        let mut padded;
-        let input = if chunk.len() < sr as usize {
-            padded = chunk.to_vec();
-            padded.resize(sr as usize, 0.0);
-            &padded[..]
-        } else {
-            chunk
-        };
-        let text = recognize(idx, input).map_err(|error| {
-            let seconds = idx * 12;
-            format!("第{}段（{:02}:{:02}）转写失败，本次未导入任何片段。{}", idx + 1, seconds / 60, seconds % 60, error)
-        })?;
-        if !text.trim().is_empty() {
-            segments.push((idx, text));
+    let mut index = 0;
+    for (block, samples) in samples.chunks(segment_len).enumerate() {
+        let base = block * segment_len;
+        let mut start = 0;
+        for end in boundaries(samples).into_iter().chain([samples.len()]) {
+            let range = base+start..base+end;
+            let chunk = &samples[start..end];
+            start = end;
+            let idx = index;
+            index += 1;
+            let Some(prepared) = turns::prepare(chunk, sr as usize) else { continue; };
+            let input = prepared.as_ref();
+            let text = recognize(idx, input).map_err(|error| {
+                let seconds = range.start / sr as usize;
+                format!("第{}段（{:02}:{:02}）转写失败，本次未导入任何片段。{}", idx + 1, seconds / 60, seconds % 60, error)
+            })?;
+            if !text.trim().is_empty() { segments.push((range, text)); }
         }
     }
     Ok(segments)
+}
+
+#[cfg(test)]
+fn collect_import_segments(
+    samples: &[f32], sr: u32, recognize: impl FnMut(usize, &[f32]) -> Result<String, String>,
+) -> Result<Vec<(usize, String)>, String> {
+    Ok(collect_import_turns(samples, sr, |_| vec![], recognize)?
+        .into_iter().map(|(r,t)| (r.start / (sr as usize * 12), t)).collect())
+}
+
+#[test]
+fn imports_keep_original_offsets_after_speaker_changes() {
+    let frames = vec![0.3; 1400];
+    let chunks = collect_import_turns(&frames, 100,
+        |s| if s.len() > 400 { vec![400, 900] } else { vec![] },
+        |idx,_| Ok(format!("{idx}"))).unwrap();
+    assert_eq!(chunks.iter().map(|(r,_)| r.clone()).collect::<Vec<_>>(),
+        [0..400,400..900,900..1200,1200..1400]);
 }
 
 /// Offline post-hearing audio import (.m4a / .mp3 / .wav) using macOS native `afconvert` (zero ffmpeg needed!).
@@ -1420,7 +1492,8 @@ pub async fn transcribe_imported_audio(
         drop(cleanup);
         let (samples, sr) = parse_wav_pcm16(&wav_bytes)?;
 
-        let segments = collect_import_segments(&samples, sr, |seg_idx, chunk| {
+        if sr != 16000 { return Err("转换后的采样率异常，请重新导入".into()); }
+        let segments = collect_import_turns(&samples, sr, |s| turns::boundaries(&app, s), |seg_idx, chunk| {
             let seg_wav = tmp_dir.join(format!("seg_{}_{}.wav", Uuid::new_v4(), seg_idx));
             let _cleanup = TemporaryWav(&seg_wav);
             write_pcm16_wav(chunk, sr, &seg_wav)?;
@@ -1429,10 +1502,9 @@ pub async fn transcribe_imported_audio(
         let mut results = Vec::new();
         let mut prev_role = String::new();
         let mut prev_text = String::new();
-        let seg_len = sr as usize * 12;
-        for (seg_idx, txt) in segments {
-            let start = seg_idx * seg_len;
-            let chunk = &samples[start..(start + seg_len).min(samples.len())];
+        for (range, txt) in segments {
+            let total_secs = range.start / sr as usize;
+            let chunk = &samples[range];
             let (emb, _) = extract_best_speaker_embedding(&app, chunk, sr);
             let (cluster_id, speaker_label, speaker_role, match_reason, relabel_cluster) =
                 assign_speaker_for_chunk(
@@ -1446,7 +1518,6 @@ pub async fn transcribe_imported_audio(
                     our_role.as_deref().unwrap_or_default(),
                 );
 
-            let total_secs = seg_idx * 12;
             let time_str = format!("{:02}:{:02}", total_secs / 60, total_secs % 60);
             prev_role = speaker_role.clone();
             prev_text = txt.clone();
@@ -1478,6 +1549,7 @@ pub async fn transcribe_imported_audio(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MicLevelEvent {
+    pub task_id: Option<String>,
     pub elapsed_sec: f32,
     pub level: f32,
 }
@@ -1520,6 +1592,7 @@ fn microphone_requires_explicit_os_approval() {
 
 static MIC_DEVICE: Mutex<()> = Mutex::new(());
 mod live;
+mod turns;
 mod voiceprint;
 
 #[tauri::command]
@@ -1570,6 +1643,7 @@ fn current_default_input_device_name() -> Option<String> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MicDeviceChangedEvent {
+    task_id: String,
     device_name: String,
     sample_rate: u32,
     switched: bool,
@@ -1634,7 +1708,8 @@ fn build_cpal_mono_stream_with_watchdog(
         }
         let rms = rms_energy(mono_slice);
         if let Ok(mut lv) = peak_level.lock() {
-            *lv = (rms * 5.0).min(1.0);
+            let meter = if rms > 0.0 { ((rms.log10() * 20. + 84.) / 72.).clamp(0.01, 1.) } else { 0. };
+            *lv = lv.max(meter);
         }
         if let Ok(mut b) = buffer.lock() {
             if b.len() < sample_rate as usize * 30 {
@@ -1652,11 +1727,7 @@ fn build_cpal_mono_stream_with_watchdog(
             device.build_input_stream(
                 &config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let mut mono = Vec::with_capacity(data.len() / channels.max(1));
-                    for frame in data.chunks(channels.max(1)) {
-                        let avg = frame.iter().sum::<f32>() / frame.len().max(1) as f32;
-                        mono.push(avg);
-                    }
+                    let mono = mix_channels(data.len(), channels, |i| data[i]);
                     push(&mono);
                 },
                 err_fn,
@@ -1668,12 +1739,7 @@ fn build_cpal_mono_stream_with_watchdog(
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let mut mono = Vec::with_capacity(data.len() / channels.max(1));
-                    for frame in data.chunks(channels.max(1)) {
-                        let avg = frame.iter().map(|&v| v as f32 / 32768.0).sum::<f32>()
-                            / frame.len().max(1) as f32;
-                        mono.push(avg);
-                    }
+                    let mono = mix_channels(data.len(), channels, |i| data[i] as f32 / 32768.);
                     push(&mono);
                 },
                 err_fn,
@@ -1685,15 +1751,7 @@ fn build_cpal_mono_stream_with_watchdog(
             device.build_input_stream(
                 &config,
                 move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                    let mut mono = Vec::with_capacity(data.len() / channels.max(1));
-                    for frame in data.chunks(channels.max(1)) {
-                        let avg = frame
-                            .iter()
-                            .map(|&v| (v as f32 - 32768.0) / 32768.0)
-                            .sum::<f32>()
-                            / frame.len().max(1) as f32;
-                        mono.push(avg);
-                    }
+                    let mono = mix_channels(data.len(), channels, |i| (data[i] as f32 - 32768.) / 32768.);
                     push(&mono);
                 },
                 err_fn,
@@ -1733,10 +1791,11 @@ pub async fn record_my_voiceprint_native(
         while elapsed < total_ms {
             std::thread::sleep(std::time::Duration::from_millis(step_ms));
             elapsed += step_ms;
-            let lv = peak.lock().map(|v| *v).unwrap_or(0.0);
+            let lv = peak.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or(0.0);
             let _ = app.emit(
                 "clearfolio://mic-level",
                 MicLevelEvent {
+                    task_id: None,
                     elapsed_sec: (elapsed as f32 / 1000.0).min(secs as f32),
                     level: lv,
                 },
@@ -1883,6 +1942,32 @@ fn samples_f32_to_pcm16_le(samples: &[f32]) -> Vec<u8> {
     out
 }
 
+// A provider ID is scoped to one connection. Missing IDs never name a shared speaker.
+fn cloud_identity(session: &str, task: &str, id: Option<&str>, text: &str, mixed: bool)
+    -> (String, String, String, String, Option<(String, String, String)>)
+{
+    if let Some(raw) = id {
+        let (key, label, role) = resolve_cloud_speaker_label(session, &format!("{task}:{raw}"));
+        return (key, label, role, "云端分人".into(), None);
+    }
+    let key = format!("unbound-{}", Uuid::new_v4());
+    if mixed {
+        return (key, "多人待核".into(), "other".into(), "可能多人发言，缺少可靠词时间".into(), None);
+    }
+    (key, "身份待核".into(), "other".into(),
+        if is_judge_utterance(text) { "疑似庭审指令".into() } else { "缺少可靠分人信息".into() }, None)
+}
+
+#[test]
+fn unknown_speakers_and_distinct_connections_cannot_share_a_role() {
+    let next = |task, key| cloud_identity("fixture-cloud", task, key, "模拟答复", false);
+    assert_ne!(next("a", None).0, next("a", None).0);
+    let first = next("a", Some("1"));
+    relabel_hearing_cluster("fixture-cloud".into(), first.0, "审判长".into(), "judge".into()).unwrap();
+    assert_eq!(next("a", Some("1")).2, "judge");
+    assert_eq!(next("b", Some("1")).2, "other");
+}
+
 fn resolve_cloud_speaker_label(session_id: &str, raw_speaker_id: &str) -> (String, String, String) {
     let mut reg = clusters_map().lock().unwrap_or_else(|err| err.into_inner());
     let clusters = session_clusters(&mut reg, session_id);
@@ -1897,7 +1982,7 @@ fn resolve_cloud_speaker_label(session_id: &str, raw_speaker_id: &str) -> (Strin
         label: label.clone(),
         role: role.clone(),
         embedding: vec![],
-        sample_count: 1,
+        sample_count: 1, level_db: None, heard: std::time::Instant::now(),
         manually_labeled: false,
     });
     (raw_speaker_id.to_string(), label, role)
@@ -2009,6 +2094,7 @@ pub async fn start_hearing_mic_native(
         let _ = app.emit(
             "clearfolio://mic-device-changed",
             MicDeviceChangedEvent {
+                task_id: bound_task_id.clone(),
                 device_name: current_dev_name.clone(),
                 sample_rate: sr,
                 switched: false,
@@ -2033,6 +2119,10 @@ pub async fn start_hearing_mic_native(
             });
             match spawned {
                 Ok((pipe, events, out)) => {
+                    let audio = pipe.audio.clone();
+                    let reader_role = our_role.clone().unwrap_or_default();
+                    let reader_opposing = opposing_party.clone();
+                    let arbitration = case_name_str.contains("仲裁");
                     bridge = Some(pipe);
                     let reader_app = app.clone();
                     let reader_session = session_id.clone();
@@ -2042,6 +2132,8 @@ pub async fn start_hearing_mic_native(
                     let reader_task = task.clone();
                     let provider_label = if provider == "xfyun" { "讯飞 RTASR" } else { "阿里云通义听悟" };
                     std::thread::spawn(move || {
+                        let mut prev_role = String::new();
+                        let mut prev_text = String::new();
                         for line in BufReader::new(out).lines().map_while(Result::ok) {
                             let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
                             let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
@@ -2049,10 +2141,25 @@ pub async fn start_hearing_mic_native(
                                 let _ = events.send(live::CloudEvent::Ready);
                             } else if kind == "utterance" {
                                 let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                                let spk_id = v.get("speakerId").and_then(|x| x.as_str()).unwrap_or("cloud-1");
-                                if !txt.is_empty() {
-                                    let (cluster_id, speaker_label, speaker_role) =
-                                        resolve_cloud_speaker_label(&reader_session, spk_id);
+                                if txt.is_empty() { continue; }
+                                let provider_id = v.get("speakerId").and_then(|id| id.as_str()).filter(|id| !id.is_empty());
+                                for turn in turns::cloud_turns(&reader_app, &audio, &v, &txt) {
+                                    let txt = turn.text.trim().to_owned();
+                                    let neural = extract_neural_speaker_embedding(&reader_app, &turn.samples, 16000);
+                                    let (cluster_id, mut speaker_label, speaker_role, reason, mut relabel_cluster) =
+                                        if let Some(embedding) = neural {
+                                            assign_speaker_for_chunk(&reader_session, embedding, (&turn.samples,16000),
+                                                &txt, &prev_role, &prev_text, &reader_opposing, &reader_role)
+                                        } else {
+                                            cloud_identity(&reader_session, &reader_task_id,
+                                                provider_id.filter(|_| !turn.mixed), &txt, turn.mixed)
+                                        };
+                                    if arbitration && speaker_label == "审判长 / 法官" {
+                                        speaker_label = "仲裁员".into();
+                                        if let Some((_, label, _)) = &mut relabel_cluster { *label = speaker_label.clone(); }
+                                    }
+                                    prev_role = speaker_role.clone();
+                                    prev_text = txt.clone();
                                     let _ = reader_app.emit(
                                         "clearfolio://hearing-utterance",
                                         HearingUtteranceResult {
@@ -2061,9 +2168,9 @@ pub async fn start_hearing_mic_native(
                                             cluster_id,
                                             speaker_label,
                                             speaker_role,
-                                            match_reason: format!("云端实时流式（{}）", provider_label),
+                                            match_reason: format!("{provider_label} · {reason}"),
                                             time: Local::now().format("%H:%M:%S").to_string(),
-                                            relabel_cluster: None,
+                                            relabel_cluster,
                                             case_id: reader_case_id.clone(),
                                             proceeding_id: reader_proc_id.clone(),
                                             session_id: Some(reader_session.clone()),
@@ -2092,7 +2199,7 @@ pub async fn start_hearing_mic_native(
         }
 
         // Spawn dedicated Local Offline ASR + Speaker Diarization worker thread (primary when local, instant fallback when cloud drops!)
-        let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(8);
+        let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
         let enqueue = |samples| {
             if chunk_tx.try_send(samples).is_err() {
                 let _ = app.emit("clearfolio://hearing-engine-fallback",
@@ -2124,89 +2231,97 @@ pub async fn start_hearing_mic_native(
                 let Some(ref worker_model_path) = worker_model_opt else {
                     continue;
                 };
-                let Some(input) = live_recognizer_input(&samples) else { continue; };
-                let wav_path = tmp_dir.join(format!("live_{}.wav", Uuid::new_v4()));
-                if write_pcm16_wav(&input, 16000, &wav_path).is_err() {
+                let mut start = 0;
+                for end in turns::boundaries(&worker_app, &samples).into_iter().chain([samples.len()]) {
+                    let samples = &samples[start..end];
+                    start = end;
+                    let Some(input) = live_recognizer_input(samples) else { continue; };
+                    let wav_path = tmp_dir.join(format!("live_{}.wav", Uuid::new_v4()));
+                    if write_pcm16_wav(&input, 16000, &wav_path).is_err() {
+                        let _ = fs::remove_file(&wav_path);
+                        worker_task.report(&worker_app, "warning", "临时音频写入失败，该段未转写。请检查磁盘空间并核对笔录。");
+                        continue;
+                    }
+                    let dyn_prompt = build_legal_whisper_prompt(
+                        &worker_case_name,
+                        &worker_our_party,
+                        &worker_opposing_party,
+                        &prev_text,
+                    );
+                    worker_task.report(&worker_app, "recognition", "已收音，正在识别");
+                    let txt_res = run_whisper_on_wav(
+                        &worker_app,
+                        worker_model_path,
+                        &wav_path,
+                        Some(&dyn_prompt),
+                    );
                     let _ = fs::remove_file(&wav_path);
-                    worker_task.report(&worker_app, "warning", "临时音频写入失败，该段未转写。请检查磁盘空间并核对笔录。");
-                    continue;
-                }
-                let dyn_prompt = build_legal_whisper_prompt(
-                    &worker_case_name,
-                    &worker_our_party,
-                    &worker_opposing_party,
-                    &prev_text,
-                );
-                let txt_res = run_whisper_on_wav(
-                    &worker_app,
-                    worker_model_path,
-                    &wav_path,
-                    Some(&dyn_prompt),
-                );
-                let _ = fs::remove_file(&wav_path);
 
-                if txt_res.is_err() {
-                    worker_task.report(&worker_app, "warning", "本机识别引擎执行失败，该段未转写。请检查模型并核对笔录。");
-                }
-                if let Ok(txt) = txt_res {
-                    if !txt.trim().is_empty() {
-                        let (emb, _) = extract_best_speaker_embedding(&worker_app, &samples, 16000);
-                        let (
-                            cluster_id,
-                            mut speaker_label,
-                            speaker_role,
-                            match_reason,
-                            mut relabel_cluster,
-                        ) = assign_speaker_for_chunk(
-                            &worker_session_id,
-                            emb,
-                            (&samples, 16000),
-                            &txt,
-                            &prev_role,
-                            &prev_text,
-                            &worker_opposing_party,
-                            &worker_role,
-                        );
-                        if is_arbitration || txt.contains("仲裁庭") || txt.contains("仲裁员") {
-                            if speaker_label == "审判长 / 法官" {
-                                speaker_label = "仲裁员".into();
-                                if let Some((cid, _, rl)) = relabel_cluster {
-                                    relabel_cluster = Some((cid, "仲裁员".into(), rl));
-                                }
-                            }
-                        } else if speaker_label == "审判长 / 法官" {
-                            speaker_label = "审判长".into();
-                            if let Some((cid, _, rl)) = relabel_cluster {
-                                relabel_cluster = Some((cid, "审判长".into(), rl));
-                            }
-                        }
-                        prev_role = speaker_role.clone();
-                        prev_text = txt.clone();
-                        let _ = worker_app.emit(
-                            "clearfolio://hearing-utterance",
-                            HearingUtteranceResult {
-                                skipped: false,
-                                text: txt,
+                    if txt_res.is_err() {
+                        worker_task.report(&worker_app, "recognition", "已收音，识别失败");
+                        worker_task.report(&worker_app, "warning", "本机识别引擎执行失败，该段未转写。请检查模型并核对笔录。");
+                    }
+                    if let Ok(txt) = txt_res {
+                        if txt.trim().is_empty() {
+                            worker_task.report(&worker_app, "recognition", "已收音，未识别出文字");
+                        } else {
+                            worker_task.report(&worker_app, "recognition", "");
+                            let (emb, _) = extract_best_speaker_embedding(&worker_app, samples, 16000);
+                            let (
                                 cluster_id,
-                                speaker_label,
+                                mut speaker_label,
                                 speaker_role,
                                 match_reason,
-                                time: Local::now().format("%H:%M:%S").to_string(),
-                                relabel_cluster,
-                                case_id: worker_case_id.clone(),
-                                proceeding_id: worker_proc_id.clone(),
-                                session_id: Some(worker_session_id.clone()),
-                                task_id: Some(worker_task_id.clone()),
-                            },
-                        );
+                                mut relabel_cluster,
+                            ) = assign_speaker_for_chunk(
+                                &worker_session_id,
+                                emb,
+                                (samples, 16000),
+                                &txt,
+                                &prev_role,
+                                &prev_text,
+                                &worker_opposing_party,
+                                &worker_role,
+                            );
+                            if is_arbitration || txt.contains("仲裁庭") || txt.contains("仲裁员") {
+                                if speaker_label == "审判长 / 法官" {
+                                    speaker_label = "仲裁员".into();
+                                    if let Some((cid, _, rl)) = relabel_cluster {
+                                        relabel_cluster = Some((cid, "仲裁员".into(), rl));
+                                    }
+                                }
+                            } else if speaker_label == "审判长 / 法官" {
+                                speaker_label = "审判长".into();
+                                if let Some((cid, _, rl)) = relabel_cluster {
+                                    relabel_cluster = Some((cid, "审判长".into(), rl));
+                                }
+                            }
+                            prev_role = speaker_role.clone();
+                            prev_text = txt.clone();
+                            let _ = worker_app.emit(
+                                "clearfolio://hearing-utterance",
+                                HearingUtteranceResult {
+                                    skipped: false,
+                                    text: txt,
+                                    cluster_id,
+                                    speaker_label,
+                                    speaker_role,
+                                    match_reason,
+                                    time: Local::now().format("%H:%M:%S").to_string(),
+                                    relabel_cluster,
+                                    case_id: worker_case_id.clone(),
+                                    proceeding_id: worker_proc_id.clone(),
+                                    session_id: Some(worker_session_id.clone()),
+                                    task_id: Some(worker_task_id.clone()),
+                                },
+                            );
+                        }
                     }
                 }
             }
         });
 
         let mut ticks = 0u32;
-        let mut speech_ticks = 0u32;
-        let mut silence_ticks = 0u32;
         let mut seg_ticks = 0u32;
         let mut zero_sample_ticks = 0u32;
         let mut stream = Some(initial_stream);
@@ -2278,7 +2393,7 @@ pub async fn start_hearing_mic_native(
                             });
                             if !sent && !task.has_local {
                                 task.report(&app, "warning", "设备切换时有音频未转写，请核对笔录。");
-                            } else if !sent && !samples.is_empty() && rms_energy(&samples) >= 0.004 {
+                            } else if !sent && turns::signal(&samples) {
                                 enqueue(samples);
                             }
                         }
@@ -2305,6 +2420,7 @@ pub async fn start_hearing_mic_native(
                             let _ = app.emit(
                                 "clearfolio://mic-device-changed",
                                 MicDeviceChangedEvent {
+                                    task_id: bound_task_id.clone(),
                                     device_name: new_name,
                                     sample_rate: new_sr,
                                     switched: true,
@@ -2315,6 +2431,7 @@ pub async fn start_hearing_mic_native(
                         // With no stream the next watchdog interval retries the default.
                         if !recovering {
                             let _ = app.emit("clearfolio://mic-device-changed", MicDeviceChangedEvent {
+                                task_id: bound_task_id.clone(),
                                 device_name: "麦克风暂不可用，正在重连".into(),
                                 sample_rate: 0,
                                 switched: false,
@@ -2325,10 +2442,11 @@ pub async fn start_hearing_mic_native(
                 }
             }
 
-            let lv = peak.lock().map(|v| *v).unwrap_or(0.0);
+            let lv = peak.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or(0.0);
             let _ = app.emit(
                 "clearfolio://mic-level",
                 MicLevelEvent {
+                    task_id: Some(bound_task_id.clone()),
                     elapsed_sec: ticks as f32 * 0.15,
                     level: lv,
                 },
@@ -2355,17 +2473,9 @@ pub async fn start_hearing_mic_native(
             }
 
             // Local offline path (or seamless automatic fallback when cloud drops!)
-            if lv >= 0.045 {
-                speech_ticks += 1;
-                silence_ticks = 0;
-            } else {
-                silence_ticks += 1;
-            }
-
-            let should_flush = (speech_ticks >= 8 && silence_ticks >= 4) || seg_ticks >= 52;
+            let should_flush = seg_ticks >= 36 || buf.lock()
+                .map(|b| turns::pause_after_voice(&b, sr)).unwrap_or(false);
             if should_flush {
-                speech_ticks = 0;
-                silence_ticks = 0;
                 seg_ticks = 0;
 
                 let drained = {
@@ -2374,7 +2484,7 @@ pub async fn start_hearing_mic_native(
                 };
                 if !drained.is_empty() {
                     let samples = resample_to_16k(&drained, sr);
-                    if rms_energy(&samples) >= 0.004 {
+                    if turns::signal(&samples) {
                         enqueue(samples);
                     }
                 }
@@ -2390,7 +2500,7 @@ pub async fn start_hearing_mic_native(
             let sent = bridge.as_mut().is_some_and(|pipe| {
                 pipe.send(&task, &samples_f32_to_pcm16_le(&samples)).is_ok()
             });
-            if !sent && !samples.is_empty() && rms_energy(&samples) >= 0.004 {
+            if !sent && turns::signal(&samples) {
                 if task.has_local { enqueue(samples); }
                 else { task.report(&app, "warning", "结束时有音频未送达云端，请核对末段笔录。"); }
             }
@@ -2751,5 +2861,52 @@ fn self_description_respects_mandate_changes_and_procedural_sides() {
         assert_eq!(infer_role_from_semantics(&text, "", "", "", side).unwrap().1, "ours", "{text}");
         let text = format!("我是{side}代理人，{side}已解除委托。");
         assert_eq!(infer_role_from_semantics(&text, "", "", "", side), None, "{text}");
+    }
+}
+
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn synthetic_turns_using_bundled_speaker_encoder() {
+    let Some(fixtures) = std::env::var_os("FOLION_TURN_FIXTURES") else { return };
+    let model = PathBuf::from(std::env::var_os("FOLION_TURN_MODELS").unwrap()).join(SPEAKER_MODEL_FILENAME);
+    let lib = std::env::var_os("FOLION_TEST_SPEAKER_BIN").map(PathBuf::from).unwrap_or_else(||
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/asr/folion-speaker"));
+    let audio: Vec<_> = (0..4).map(|n| {
+        let raw = fs::read(Path::new(&fixtures).join(format!("{n}.wav"))).unwrap();
+        let (samples, hz) = parse_wav_pcm16(&raw).unwrap();
+        assert_eq!(hz, 16000);
+        samples
+    }).collect();
+    let encode = |pcm: &[f32]| neural_embedding(&model, &lib, pcm, 16000);
+    let first = encode(&audio[0]).unwrap();
+    {
+        // Terminate only the child spawned by this isolated test.
+        let mut worker = SPEAKER_WORKER.lock().unwrap();
+        let child = &mut worker.as_mut().unwrap().child;
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    let after_restart = encode(&audio[0]).expect("first utterance after worker exit must be retried");
+    assert!(cosine_similarity(&first, &after_restart) > 0.99);
+    let mut voices = Vec::new();
+    for (n, x) in audio.iter().enumerate() {
+        let (id, _, _, _, _) = assign_speaker_for_chunk("synthetic-turns", encode(x).unwrap(),
+            (x, 16000), "模拟材料", "", "", "", "我方为原告");
+        println!("turn {n}: {id}");
+        voices.push(id);
+    }
+    assert_eq!(voices[0],voices[2]);
+    assert_eq!(voices[1],voices[3]);
+    assert_ne!(voices[0],voices[1]);
+    for &(a,b) in &[(0,1),(1,2),(2,3),(0,2),(1,3)] {
+        let joined = [audio[a].as_slice(),audio[b].as_slice()].concat();
+        let points = turns::cuts(&joined, encode);
+        println!("voices {a}-{b}: expected boundary {}, actual {points:?}",audio[a].len());
+        if voices[a] == voices[b] { assert!(points.is_empty()); }
+        else {
+            assert_eq!(points.len(), 1);
+            assert!(points[0].abs_diff(audio[a].len()) < 8000);
+        }
     }
 }

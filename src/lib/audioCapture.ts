@@ -181,7 +181,7 @@ export async function startChunkedMicRecorder(
     audio: {
       channelCount: 1,
       echoCancellation: true,
-      noiseSuppression: true,
+      noiseSuppression: false,
       autoGainControl: true,
     },
   });

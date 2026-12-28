@@ -2455,6 +2455,11 @@ export default function App() {
           ourRole={selectedCase?.role || ''}
           ourParty={activeCase?.ourParty || ''}
           opposingParty={activeCase?.opposingParty || ''}
+          answerReady={analysisConfigured(config, !!piRuntime?.available)}
+          answerModel={config.aiEngine === 'offline' ? '未启用 AI' : config.aiEngine === 'pi_cli' ? 'Pi' : config.aiModel}
+          answerEndpoint={config.aiBaseUrl}
+          answerLocal={config.aiEngine === 'api' && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(config.aiBaseUrl.trim())}
+          onAnswerSettings={() => openSettings('ai')}
           hearingAsrEngine={config.hearingAsrEngine || 'local'}
           cloudAsrConfigured={
             config.hearingAsrEngine === 'xfyun'

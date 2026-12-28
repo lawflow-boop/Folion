@@ -138,7 +138,7 @@ try {
     });
     assert.ok(await reminder.evaluate(e => e.scrollWidth <= e.clientWidth &&
       e.scrollHeight <= e.clientHeight && e.getBoundingClientRect().bottom <= innerHeight));
-    await label('开启实时转写').click({ trial: true });
+    await label('录音').click({ trial: true });
   }
   assert.deepEqual(errors, []);
   console.log('UI regression passed');

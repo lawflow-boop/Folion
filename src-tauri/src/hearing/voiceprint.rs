@@ -45,7 +45,14 @@ fn remove_key(id: &CString) -> Result<(), String> {
     Ok(())
 }
 
-static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn clear_enrollment_labels() {
+    let mut sessions = super::clusters_map().lock().unwrap_or_else(|e| e.into_inner());
+    for speakers in sessions.values_mut() {
+        speakers.retain(|c| c.cluster_id != "ours-vp");
+    }
+}
+
+pub(super) static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(target_os = "macos")]
 pub(super) fn save(voice: &StoredVoiceprint) -> Result<(), String> {
     let _guard = WRITE.lock().map_err(|_| "声纹保存忙，请重试")?;
@@ -63,6 +70,7 @@ pub(super) fn save(voice: &StoredVoiceprint) -> Result<(), String> {
         let _ = remove_key(&id);
         return Err(format!("保存声纹引用失败：{e}"));
     }
+    clear_enrollment_labels();
     if let Some(previous) = old {
         remove_key(&previous).map_err(|_| "新声纹已保存，旧条目未能从钥匙串移除".to_string())?;
     }
@@ -77,6 +85,7 @@ pub(super) fn save(_: &StoredVoiceprint) -> Result<(), String> {
 pub(super) fn delete() -> Result<(), String> {
     let _guard = WRITE.lock().map_err(|_| "声纹保存忙，请重试")?;
     let path = voiceprint_file()?;
+    clear_enrollment_labels();
     if path.exists() {
         let data = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
