@@ -1,0 +1,68 @@
+<p align="center"><img src="public/folion-egret.png" width="80" alt="Folion egret"></p>
+
+<h1 align="center">Folion（案界）</h1>
+<p align="center">A local case workspace for litigation and arbitration lawyers<br>macOS · Apple Silicon · 1.0.0-beta.1</p>
+<p align="center"><a href="README.md">简体中文</a> · <a href="RELEASE.md">Release notes</a> · <a href="https://github.com/lawflow-boop/Folion/releases/tag/v1.0.0-beta.1">Download</a> · <a href="SECURITY.md">Security</a></p>
+
+Folion works with case folders on your Mac. Open a contract and a pleading side by side, search for a payment condition, follow a hit back to the source, and copy the relevant passage with its citation.
+
+![Contract and pleading side by side with local search results](docs/assets/screenshot-reading.png)
+
+*The screenshots show the beta interface in an offline browser demo. All documents, names and statements are fictional. The application interface is in Chinese.*
+
+## Install the public beta
+
+1. Use an Apple Silicon Mac running macOS 13 or later. Download the DMG and checksum file for the **v1.0.0-beta.1** pre-release from [Releases](https://github.com/lawflow-boop/Folion/releases).
+2. Run `shasum -a 256 -c SHA256SUMS.txt` in the download folder. Check that the filename matches and the result is `OK`. Open the image and drag `Folion Beta.app` to Applications.
+3. This build has an ad hoc signature and has not been notarized by Apple. macOS may block it. Stop if the source or checksum is uncertain. Source build instructions are below.
+4. Start with copies of your documents. On first launch, choose 添加文件夹 to open one local case folder, or choose 跳过 to add one later. Staged files stay in application storage for new installations. Keep independent backups of your originals.
+
+The beta and development applications can coexist. The beta stores its configuration, indexes and annotations in `~/Library/Application Support/Folion Beta/`. It does not automatically import development data. **Selecting the same case folder in both apps gives both access to the same files.** Renames, moves, Trash actions and manual Word saves affect those files directly.
+
+## Review and drafting
+
+<img src="docs/assets/screenshot-new-case.png" alt="Select a local case folder" width="440" />
+
+- Choose 新建案件 → 添加文件夹 and select or create a local folder. The folder itself becomes the case, with its name and contents preserved. Organize multiple proceedings, sort incoming materials, and keep files in a temporary inbox until assigned.
+- Compare documents, open a separate reader, highlight passages, add area notes, and search within or across cases. Scans need text recognition before their contents become searchable.
+- Select a revision author in Settings under 文档模板与渲染. The default is 律师. AI revisions are saved as new Word files. Manual edits can update the selected file.
+- Use local keyword search without a model. To generate text, configure a local model, a compatible API, or Pi. Automatic case profile extraction is off by default.
+
+Use `⌘K` for quick navigation, `⌘F` to find text, `⌘⇧F` to search case files, and `⌘1` or `⌘3` to toggle the side panels.
+
+## Practice tools
+
+The toolbox includes ten tools for calculations, deadlines, evidence preparation, PDF redaction, duplicate detection, text comparison, hearing preparation and encrypted backup. Compile PDFs with continuous page numbers and create a four-column Word evidence list. Check the page ranges and content before filing.
+
+![Practice toolbox](docs/assets/screenshot-toolkit.png)
+
+## Hearing assistance
+
+Record notes by session, label speakers, consult evidence and compare transcripts. You can type notes without a speech model. Download models under 庭审与语音 for local recognition. Audio file import requires an offline model. Use recording and transcription only for simulations or where authorized.
+
+![Fictional hearing notes and evidence navigation](docs/assets/screenshot-hearing.png)
+
+## Dependencies and data
+
+| Task | Requirement |
+| --- | --- |
+| Word export and tracked changes | A working Python 3 installation |
+| Office to PDF preview | LibreOffice recommended. Page layout and annotation export depend on the available renderer |
+| Page text extraction from PDFs | Poppler with `pdftotext` |
+| PDF compilation, redaction and annotated copies | Python with PyMuPDF (`fitz`) |
+| Scans and complex layouts | Local PaddleOCR in `~/.local/paddleocr-venv`. Optional local MinerU via `PATH` or `FOLION_MINERU_BIN` |
+| Model and speech services | Local model files or provider credentials as appropriate. Providers may charge for usage |
+
+Automatic deliverables and tabular review are outside this beta. Evidence compilation and the Word evidence list remain available. Markdown drafts default to application storage. An optional `.clearfolio-md/` folder inside a case may be synchronized by your storage provider.
+
+Cloud models may receive questions, source text and other context. Automatic profile extraction and hearing suggestions can trigger requests in the background. Cloud transcription sends audio to the selected provider. Read [Security](SECURITY.md) before working with sensitive material.
+
+Review all extracted text, citations, rates, deadlines, calculations and redacted files. Encrypted application backups do not replace case file backups.
+
+## Build and contribute
+
+On Apple Silicon, prepare Node.js 24, Rust, Xcode Command Line Tools and Python 3. Run `npm ci`, then `npm run tauri:dev`. After exiting development mode, run `npm run tauri:build`. Output is under `src-tauri/target/release/bundle/`.
+
+Run `npm run test:all` and `npm run test:workflow` for verification. Some checks require Chrome, LibreOffice, Poppler and PyMuPDF. Please use only fictional examples in [issues](https://github.com/lawflow-boop/Folion/issues).
+
+Copyright © 2026 Folion Contributors. Available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Provided as is.

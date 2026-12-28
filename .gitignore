@@ -1,0 +1,10 @@
+node_modules
+dist/
+src-tauri/target/
+src-tauri/gen/
+.cargo-home/
+tmp/
+__pycache__/
+*.pyc
+.DS_Store
+*.log

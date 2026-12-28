@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Folion（案界）需要访问麦克风以进行庭审语音转写与我方声纹录入；默认使用本机离线识别，若您在设置中主动切换为第三方云端转写引擎，音频流将仅发送至您配置的对应服务商。</string>
+</dict>
+</plist>

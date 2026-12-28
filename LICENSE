@@ -1,0 +1,13 @@
+Folion（案界） is dual-licensed under either of the following licenses, at your option:
+
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license,
+shall be dual licensed as above, without any additional terms or conditions.
+
+Copyright (c) 2026 Folion Contributors
+
+For third-party open-source components and bundled native runtime libraries,
+please see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

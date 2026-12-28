@@ -1,0 +1,28 @@
+# Folion（案界）安全与隐私说明
+
+适用于 `1.0.0-beta.1`。这是公开测试版，安装包采用 ad-hoc 临时签名，未经 Apple 公证。校验和用于检查文件是否一致，无法代替开发者身份验证。
+
+## 文件和设置
+
+- 公测版在 `~/Library/Application Support/Folion Beta/` 保存设置、索引及批注。部分界面状态由本机 WebView 保存。请保护本机账户、配置文件和备份，配置可能包含服务凭据。
+- 首次使用由你逐个添加本地案件文件夹。新用户的收件暂存区设在应用数据目录内，已有用户沿用原来的暂存位置。如果选择其他版本使用的案卷目录，改名、移动、修订及导出也会影响该目录。显式选择案件内 Markdown 存储时，底稿可能随同步盘传输。
+- 新生成的 AI 工作稿与修订稿另存。手动保存修订可以写回目标文件。删除操作请仔细核对目标和提示。加密备份用于恢复应用数据，案卷原件应另外备份。
+
+## 何时会联网
+
+- 本机阅卷、索引、关键词检索、计算及本机 OCR 可在本地运行。首次下载模型需要网络。
+- 配置云端 AI 后，请求可包含用户输入、案件概况、选取或检索到的材料片段。案件信息自动提炼默认关闭。庭审自动拟答默认开启，使用云模型时可能随发言触发请求。处理敏感材料前请确认模型、自动拟答和转写设置。
+- 语音转写默认使用本机引擎。选择云端实时识别后，音频将发送至所选服务商。录音或转写前请确认授权。
+- 外部工具、模型服务、Pi 和 MCP 服务有各自的数据访问与联网行为。仅配置可信的服务与工具。
+
+## 反馈问题
+
+普通问题可通过 [Issues](https://github.com/lawflow-boop/Folion/issues) 提交。安全问题请优先通过仓库的私密漏洞报告入口提交。若该入口未开放，请仅在公开区请求私下联系渠道。
+
+请提供应用版本、macOS 版本、复现步骤、预期与实际结果。请用虚构文件复现，不要附上真实案卷、未脱敏截图、录音、完整日志、备份或凭据。
+
+## Security reports
+
+This pre-release stores application data separately from development builds. Selected case folders can still be shared. Cloud AI, automatic hearing suggestions, cloud transcription and external integrations may transmit case text or audio. Review these settings before use.
+
+Report security issues privately through GitHub if the repository offers private reporting. Otherwise, request a private channel without posting details. Use fictional examples and omit client data, recordings, credentials, backups and raw logs.
