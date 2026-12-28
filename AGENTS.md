@@ -46,6 +46,7 @@ Folion（案界，英文拼法 Folion）采用 SemVer，同一产品依次公开
    - 自动生成的工作稿与导出件另存新文件，绝不静默覆盖原件。
 3. **外部引用核验门禁**：流式生成预览不得作为正式答复、后续上下文或 Word 稿件；未核验的外部案例或法条必须显式标记。
 4. **庭审录音合规提醒**：庭审辅助界面须常驻模拟庭审与合法授权提示；默认本机离线采音识别，云端转写仅在用户显式切换并配置密钥后启用。
+   - macOS 发布包必须包含麦克风用途说明及音频输入签名授权项。首次采音前检查系统授权，用户拒绝时不启动云端转写。
 5. **本机离线 OCR 纪律**：严禁在未经用户同意的情况下将案卷材料上传至远程 OCR；本机 OCR 子进程须保留 RSS 内存看门狗与大图降采样保护。
 6. **隐私与测试数据隔离**：测试夹具、文档与截图一律使用虚构示例数据，严禁将任何真实案件材料、真实当事人信息或 API Key 提交到仓库。
 
@@ -74,4 +75,6 @@ Folion/
 ```bash
 npm run build      # TypeScript 类型检查与 Vite 生产构建
 npm run test:all   # Vitest 前端单测 + Rust cargo test + Python unittest
+# 构建后对实际发行包执行（含磁盘映像内的应用）
+python3 scripts/verify_macos_bundle.py "src-tauri/target/release/bundle/macos/Folion Beta.app"
 ```

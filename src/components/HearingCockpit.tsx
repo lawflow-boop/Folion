@@ -942,7 +942,12 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         : '本机离线实时转写（音频不离本机）';
       onToast(`已开启${engineText}`);
     } catch (e) {
-      onToast(`无法开启麦克风：${String(e)}`);
+      recordingOwnerRef.current = null;
+      setMicLevel(0);
+      setActiveMicName('');
+      const message = `无法开启麦克风：${String(e)}`;
+      setFallbackNotice(message);
+      onToast(message);
     }
   };
 
@@ -1889,7 +1894,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               >
                 <div
                   className="h-full rounded-full bg-[var(--danger)] transition-[width] duration-75"
-                  style={{ width: `${Math.max(8, Math.round(micLevel * 100))}%` }}
+                  style={{ width: `${Math.max(0, Math.round(micLevel * 100))}%` }}
                 />
               </div>
             )}

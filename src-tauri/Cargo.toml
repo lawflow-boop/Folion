@@ -1,6 +1,6 @@
 [package]
 name = "clearfolio"
-version = "1.0.0-beta.1"
+version = "1.0.0-beta.2"
 description = "Folion（案界）— 面向争议解决律师的本地案件工作台"
 authors = ["Folion Contributors"]
 license = "MIT OR Apache-2.0"
@@ -11,6 +11,7 @@ name = "clearfolio_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]

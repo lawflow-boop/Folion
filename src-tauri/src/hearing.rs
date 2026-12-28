@@ -1410,6 +1410,42 @@ pub struct MicLevelEvent {
     pub level: f32,
 }
 
+#[cfg(target_os = "macos")]
+fn microphone_permission(status: i32) -> Result<(), String> {
+    match status {
+        3 => Ok(()), // AVAuthorizationStatusAuthorized
+        1 => Err("此 Mac 的麦克风访问受到系统限制，请检查设备管理策略。".into()),
+        2 => Err("麦克风访问被拒绝。请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Folion Beta，然后重新打开应用。".into()),
+        -1 => Err("等待麦克风授权超时，请处理系统提示后重试。".into()),
+        _ => Err("未获得麦克风授权，请检查系统权限后重试。".into()),
+    }
+}
+
+async fn authorize_microphone() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn folion_microphone_authorization() -> i32;
+        }
+        // SAFETY: The linked Objective-C helper takes no pointers and returns
+        // the OS authorization status. Its completion block owns its semaphore.
+        let status = tauri::async_runtime::spawn_blocking(|| unsafe {
+            folion_microphone_authorization()
+        }).await.map_err(|e| format!("检查麦克风权限失败：{e}"))?;
+        microphone_permission(status)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn microphone_requires_explicit_os_approval() {
+    for status in [-1, 0, 1, 2, 4] {
+        assert!(microphone_permission(status).is_err());
+    }
+    assert!(microphone_permission(3).is_ok());
+}
+
 static MIC_DEVICE: Mutex<()> = Mutex::new(());
 static LIVE_MIC_STOP: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 
@@ -1603,6 +1639,7 @@ pub async fn record_my_voiceprint_native(
     speaker_label: String,
     duration_secs: u64,
 ) -> Result<String, String> {
+    authorize_microphone().await?;
     let secs = duration_secs.clamp(3, 12);
     tauri::async_runtime::spawn_blocking(move || {
         let buf = Arc::new(Mutex::new(Vec::<f32>::new()));
@@ -1792,7 +1829,7 @@ fn resolve_cloud_speaker_label(session_id: &str, raw_speaker_id: &str) -> (Strin
 }
 
 #[tauri::command]
-pub fn start_hearing_mic_native(
+pub async fn start_hearing_mic_native(
     app: AppHandle,
     session_id: String,
     opposing_party: String,
@@ -1833,6 +1870,9 @@ pub fn start_hearing_mic_native(
         );
     }
 
+    // Never start a cloud task or displace a live session before authorization.
+    authorize_microphone().await?;
+
     // Stop any previous live mic session cleanly
     let stop_flag = Arc::new(AtomicBool::new(false));
     {
@@ -1865,7 +1905,20 @@ pub fn start_hearing_mic_native(
                 None,
             ) {
                 Ok(s) => {
-                    let _ = init_tx.send(Ok(()));
+                    // Core Audio may successfully open a device without delivering any frames.
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while !arrived.load(Ordering::Relaxed) {
+                        if stop_flag.load(Ordering::SeqCst) || stream_error.load(Ordering::SeqCst)
+                            || std::time::Instant::now() >= until
+                        {
+                            let _ = init_tx.send(Err("未收到麦克风数据，请检查「系统设置 → 声音 → 输入」中的设备后重试。".into()));
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if stop_flag.load(Ordering::SeqCst) || init_tx.send(Ok(())).is_err() {
+                        return;
+                    }
                     s
                 }
                 Err(e) => {

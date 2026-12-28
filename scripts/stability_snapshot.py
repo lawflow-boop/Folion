@@ -13,7 +13,7 @@ def manifest(root):
         if f.is_symlink() or f.resolve()!=f or f.name.startswith('.env') or f.suffix in ('.key','.p12','.pem','.db','.sqlite','.log'):
             raise ValueError('Unexpected input '+name)
         if name not in {'THIRD_PARTY_NOTICES.md','src-tauri/resources/asr/whisper-cli'} and not f.name.startswith('LICENSE') and f.suffix not in {'.bcmap','.cjs','.css','.dylib','.html','.icns','.js','.json','.lock',
-                           '.mjs','.pfb','.plist','.png','.py','.rs','.sh','.so','.toml','.ts','.tsx','.ttf','.wasm'}:
+                           '.m','.mjs','.pfb','.plist','.png','.py','.rs','.sh','.so','.toml','.ts','.tsx','.ttf','.wasm'}:
             raise ValueError('Unclassified input '+name)
         files[name]=hashlib.sha256(f.read_bytes()).hexdigest()
     return {'revision':git('rev-parse','HEAD').decode().strip(),'digest':hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest(),'files':files}

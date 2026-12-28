@@ -1,8 +1,8 @@
 <p align="center"><img src="public/folion-egret.png" width="80" alt="Folion 白鹭标志"></p>
 
 <h1 align="center">Folion（案界）</h1>
-<p align="center">面向诉讼与仲裁律师的本地案件工作台<br>macOS · Apple Silicon · 1.0.0-beta.1</p>
-<p align="center"><a href="README_EN.md">English</a> · <a href="RELEASE.md">公测说明</a> · <a href="https://github.com/lawflow-boop/Folion/releases/tag/v1.0.0-beta.1">下载公测版</a> · <a href="SECURITY.md">隐私与安全</a></p>
+<p align="center">面向诉讼与仲裁律师的本地案件工作台<br>macOS · Apple Silicon · 1.0.0-beta.2</p>
+<p align="center"><a href="README_EN.md">English</a> · <a href="RELEASE.md">公测说明</a> · <a href="https://github.com/lawflow-boop/Folion/releases/tag/v1.0.0-beta.2">下载公测版</a> · <a href="SECURITY.md">隐私与安全</a></p>
 
 案界让你在已有的案件文件夹里阅卷、标注、对照证据和准备庭审。比如核对一笔货款时，可以把采购合同与起诉状并排打开，检索“验收合格”，回到相关条款核实付款期限，再把摘录连同出处复制到工作稿。
 
@@ -12,7 +12,7 @@
 
 ## 首次安装
 
-1. 使用搭载 Apple Silicon 的 Mac，系统最低版本为 macOS 13。从 [GitHub Releases](https://github.com/lawflow-boop/Folion/releases) 选择标为 **Pre-release** 的 `v1.0.0-beta.1`，下载 DMG 和 SHA-256 校验文件。
+1. 使用搭载 Apple Silicon 的 Mac，系统最低版本为 macOS 13。从 [GitHub Releases](https://github.com/lawflow-boop/Folion/releases) 选择标为 **Pre-release** 的 `v1.0.0-beta.2`，下载 DMG 和 SHA-256 校验文件。
 2. 在下载目录执行 `shasum -a 256 -c SHA256SUMS.txt`，确认文件名匹配且结果为 `OK`。打开 DMG，将 `Folion Beta.app` 拖入“应用程序”。
 3. 该预发布构建使用本地临时签名，未经 Apple 公证。macOS 可能阻止启动。若来源或校验值有疑问，请停止安装。也可按下文从源码构建。
 4. 首次启动点击“添加文件夹”，选择一个本地案件文件夹，确认后直接打开。也可点击“跳过”，稍后用“新建案件”添加。建议先用材料副本试用，保留原件的独立备份。
@@ -37,6 +37,8 @@
 ![工具箱中的费用测算、证据汇编与文件处理](docs/assets/screenshot-toolkit.png)
 
 ## 庭审辅助
+
+首次点击“开启实时转写”或录入声纹时，按 macOS 提示允许 Folion Beta 访问麦克风。如果曾拒绝，可在“系统设置 → 隐私与安全性 → 麦克风”中允许，再重新打开应用。若音量条一直为零，请在“系统设置 → 声音 → 输入”中检查当前设备和输入电平。使用蓝牙麦克风时，还要检查发射器的静音状态。
 
 可按场次记录发言、标识说话人、调取证据和核对庭后笔录。可手动记录，也可在“设置 → 庭审与语音”下载本机识别模型。实时转写默认使用本机引擎，导入录音需要离线模型。仅在模拟庭审或已获相应授权的场景使用录音和转写。
 
