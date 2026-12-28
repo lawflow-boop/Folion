@@ -14,6 +14,90 @@ from zipfile import ZipFile
 from scripts import docx_export, docx_redline as red, vault_archive as vault
 
 
+class HearingRegressionTests(unittest.TestCase):
+    def test_old_backups_do_not_replace_local_voice_or_restore_raw_audio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "vault").mkdir()
+            marker = root / "vault/my_voiceprint.json"
+            marker.write_bytes(b'{"keychain":"fixture"}')
+            backup = root / "old.tar.gz"
+            with tarfile.open(backup, "w:gz") as tar:
+                for name, data in [(vault.SNAPSHOT, b"{}"), ("vault/my_voiceprint.json", b"obsolete"),
+                                   ("vault/_asr_tmp/old.wav", b"audio"), ("vault/keep", b"valid")]:
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            vault.restore(root, backup)
+            self.assertEqual(marker.read_bytes(), b'{"keychain":"fixture"}')
+            self.assertFalse((root / "vault/_asr_tmp").exists())
+            self.assertEqual((root / "vault/keep").read_bytes(), b"valid")
+
+    def test_unconfirmed_xfyun_handshake_never_reports_success(self):
+        env = {"CF_XFYUN_APP_ID": "test", "CF_XFYUN_API_KEY": "test"}
+        with patch.dict(bridge.os.environ, env), patch.object(bridge, "SimpleWssClient") as client:
+            for payload, ok in [('{"action":"started","code":0}', True), ('{"action":"error","code":0}', False),
+                                ('{"action":"started","code":1}', False), ('{"code":"0"}', False)]:
+                client.return_value.recv_message.return_value = payload
+                self.assertEqual(bridge.test_xfyun()["ok"], ok, payload)
+
+    def test_tingwu_does_not_stream_after_error_with_task_data(self):
+        env = {"CF_TINGWU_AK_ID": "fixture", "CF_TINGWU_AK_SECRET": "fixture", "CF_TINGWU_APP_KEY": "fixture"}
+        created = {"Code":"InvalidProject","Data":{"TaskId":"fixture","MeetingJoinUrl":"wss://test.invalid"}}
+        with patch.dict(bridge.os.environ, env), patch.object(bridge, "emit"), patch.object(
+                bridge, "tingwu_request", side_effect=[(200, created), (200, {"Code": "0"})]) as api, patch.object(
+                bridge, "SimpleWssClient") as client:
+            client.return_value.connect.side_effect = ConnectionError("unexpected connection")
+            with self.assertRaises(SystemExit):
+                bridge.stream_tingwu()
+            client.assert_not_called()
+            self.assertEqual(api.call_args.args[2]["operation"], "stop")
+
+    def test_tingwu_cleanup_failure_remains_visible_after_stream_ends(self):
+        env = {"CF_TINGWU_AK_ID": "fixture", "CF_TINGWU_AK_SECRET": "fixture", "CF_TINGWU_APP_KEY": "fixture"}
+        created = {"Code":"0","Data":{"TaskId":"fixture","MeetingJoinUrl":"wss://test.invalid"}}
+        with patch.dict(bridge.os.environ, env), patch.object(bridge, "emit") as notify, patch.object(
+                bridge, "tingwu_request", side_effect=[(200, created), TimeoutError()]), patch.object(
+                bridge, "SimpleWssClient"), patch.object(bridge, "_push_tingwu"):
+            bridge.stream_tingwu()
+            self.assertEqual(notify.call_args.args[0]["type"], "warning")
+
+    def run_probe(self, responses):
+        env = {"CF_TINGWU_AK_ID": "fixture", "CF_TINGWU_AK_SECRET": "fixture",
+               "CF_TINGWU_APP_KEY": "fictional-project"}
+        with patch.dict(bridge.os.environ, env), patch.object(bridge, "tingwu_request", side_effect=responses) as api:
+            result = bridge.test_tingwu()
+        self.assertEqual(api.call_args_list[0].args[3]["AppKey"], env["CF_TINGWU_APP_KEY"])
+        return result, api
+
+    def test_missing_key_or_project_never_passes_probe(self):
+        for response in [(403, {"Code": "InvalidAccessKeyId.NotFound"}), (404, {}), (200, {"Data": {}})]:
+            result, api = self.run_probe([response])
+            self.assertFalse(result["ok"])
+            self.assertEqual(api.call_count, 1)
+
+    def test_probe_must_confirm_cleanup(self):
+        created = (200, {"Code": "0", "Data": {"TaskId": "test", "MeetingJoinUrl": "wss://test.invalid"}})
+        for stop, ok in [((200, {"Code": "0"}), True), ((403, {}), False), (TimeoutError(), False)]:
+            result, api = self.run_probe([created, stop])
+            self.assertEqual(result["ok"], ok)
+            self.assertEqual(api.call_args.args[2]["operation"], "stop")
+            self.assertEqual(api.call_args.args[3], {"Input": {"TaskId": "test"}})
+
+    def test_voice_and_temporary_audio_excluded_from_backup(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            folder = root / "vault"
+            (folder / "_asr_tmp").mkdir(parents=True)
+            (folder / "_asr_tmp" / "live.wav").write_bytes(b"test")
+            (folder / "my_voiceprint.json").write_text("{}")
+            (folder / "keep.txt").write_text("fixture")
+            archive = root / "example.tar.gz"
+            vault.pack(root, archive, b"{}")
+            with tarfile.open(archive) as f:
+                self.assertEqual([n for n in f.getnames() if n.startswith("vault/")], ["vault/keep.txt"])
+
+
 class FollowupTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

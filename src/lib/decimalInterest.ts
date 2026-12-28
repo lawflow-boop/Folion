@@ -23,3 +23,16 @@ export function parseInterestInput(raw: string, grouped = false): number {
   if (grouped && /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(text)) return Number(text.replaceAll(',', ''));
   return /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) ? Number(text) : NaN;
 }
+
+// The copied principal is printed to two decimal places. Reject any
+// precision loss before converting a pasted decimal to a JS number.
+export function parsePrincipal(raw: string): number {
+  const amount = parseInterestInput(raw, true);
+  if (!Number.isFinite(amount) || amount <= 0) return NaN;
+  const text = raw.trim().replace(/[０-９．，]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const [whole, fraction = ''] = text.replaceAll(',', '').split('.');
+  if (/[1-9]/.test(fraction.slice(2))) return NaN;
+  const fen = BigInt((whole || '0') + fraction.slice(0, 2).padEnd(2, '0'));
+  return fen <= BigInt(Number.MAX_SAFE_INTEGER) && roundedProduct([amount, 100], 1, 0) === Number(fen)
+    ? amount : NaN;
+}

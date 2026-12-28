@@ -483,6 +483,24 @@ fn metadata_and_reimport_use_primary_case() {
     assert!(get_workspace_config().unwrap().root_dir.is_empty());
     assert!(list_cases_inner("").unwrap().is_empty());
     let single = fixture("仅关联的本地案件");
+    // This test runs in its own process. A damaged list must not become
+    // an empty list on startup or be overwritten by the next user action.
+    let links = linked_cases_path().unwrap();
+    let hidden = hidden_cases_path().unwrap();
+    for path in [&links, &hidden] {
+        fs::write(path, b"[").unwrap();
+        assert!(list_cases_inner("").is_err());
+        assert!(tauri::async_runtime::block_on(m2::link_case_folder(
+            String::new(), single.display().to_string(), Vec::new()
+        )).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"[");
+        fs::write(path, b"[]").unwrap();
+        assert_eq!(fs::read(&links).unwrap(), b"[]");
+    }
+    let unavailable = fixture("挂载盘").join("离线目录");
+    save_linked_cases(&[unavailable.display().to_string()]).unwrap();
+    assert_eq!(enumerate_cases("").unwrap().skipped, 1);
+    save_linked_cases(&[]).unwrap();
     let chosen = single.display().to_string();
     let doc = single.join("原文.txt");
     fs::write(&doc, "虚构内容").unwrap();
@@ -553,7 +571,7 @@ fn metadata_and_reimport_use_primary_case() {
     let recreated = root.join("recreated").display().to_string();
     save_hidden_cases(&[recreated.clone()]).unwrap();
     create("recreated").unwrap();
-    assert!(!load_hidden_cases().contains(&recreated));
+    assert!(!load_hidden_cases().unwrap().contains(&recreated));
     let outside = root.join("outside.txt");
     fs::write(&outside, "external fixture").unwrap();
     let escape = folder.join("external.txt");

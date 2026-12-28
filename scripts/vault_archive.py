@@ -56,11 +56,20 @@ def check_snapshot(data):
         raise ValueError("无效的前端状态快照")
 
 
+def local_only(parts):
+    # Older backups can contain plaintext voiceprints or in-flight WAV files.
+    # Never overwrite a Keychain reference with another machine's enrollment.
+    prefix = tuple(part.casefold() for part in parts[:2])
+    return prefix in {("vault", "my_voiceprint.json"), ("vault", "_asr_tmp")}
+
+
 def pack(root, archive, snapshot):
     check_snapshot(snapshot)
 
     def include(member):
         parts = PurePosixPath(member.name).parts
+        if local_only(parts):
+            return None
         if len(parts) > 1 and parts[0] == "pi-sandbox" and parts[1] in TRANSIENT:
             return None
         if not (member.isfile() or member.isdir()):
@@ -116,6 +125,8 @@ def restore(root, archive):
                 if target is None:
                     continue
                 parts = target.relative_to(root).parts
+                if local_only(parts):
+                    continue
                 if parts[0] == "pi-sandbox" and len(parts) > 1 and parts[1] in TRANSIENT:
                     continue
                 key = unicodedata.normalize("NFC", str(target)).casefold()

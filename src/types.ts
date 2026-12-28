@@ -423,6 +423,8 @@ export interface HearingEngineStatus {
   models: AsrModelInfo[];
   activeModelId: string | null;
   voiceprintRegistered: boolean;
+  voiceprintLegacy?: boolean;
+  voiceprintError?: string | null;
   voiceprintLabel: string;
 }
 

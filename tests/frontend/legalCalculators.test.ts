@@ -129,3 +129,23 @@ describe('legalCalculators', () => {
     });
   });
 });
+
+describe('review3 interest output', () => {
+  const base = { principal: 10000, mode: 'delay_double' as const, yearBasis: 360 as const,
+    startDate:'2026-01-01', endDate:'2026-01-02', multiplier:1, customRate:0 };
+  it('uses the chosen basis for annualizing a fixed daily rate', () => {
+    const daily = calculateInterest(base)!;
+    expect(daily.segments[0].annualRatePct).toBe(6.3);
+    expect(daily.totalInterest).toBe(1.75);
+    expect(calculateInterest({...base,yearBasis:365})!.segments[0].annualRatePct).toBe(6.3875);
+  });
+  it('rejects sub-fen principal and unsafe results without reducing interest-rate precision', () => {
+    expect(calculateInterest({...base,principal:0.004})).toBeNull();
+    expect(calculateInterest({...base,principal:0.29})).not.toBeNull();
+    expect(calculateInterest({...base,mode:'custom_annual',customRate:1e308})).toBeNull();
+  });
+  it('marks extrapolation past the last offline rate in copied details', () => {
+    const result = calculateInterest({...base,mode:'lpr1y',endDate:'2099-01-01'})!;
+    expect(result.formulaNote).toContain('沿用');
+  });
+});

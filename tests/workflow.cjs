@@ -3115,3 +3115,161 @@ for(const scenario of ['interrupted','old-beta','list-error'])test('First launch
   await page.getByTitle(/^切换案件或快速/).getByText('首次关联',{exact:true}).waitFor();
   assert.equal(await modal.count(),0);
 });
+
+for (const scenario of ['denied','pending','switched-case','offline','stop-error','no-model']) test('beta3 live '+scenario,async t=>{
+  const page=await open(t,{clearfolio_demo_cfg_v1:{initialized:true,aiEngine:'offline',autoOcr:false,autoAnalyzeCase:false,
+    hearingAsrEngine:'tingwu',tingwuAccessKeyId:'mock',tingwuAccessKeySecret:'mock',tingwuAppKey:'mock'}});
+  await click(page,'庭审辅助');
+  await page.evaluate(async scenario=>{
+    const {backend}=await import('/src/lib/backend.ts');
+    window.actions=[];
+    window.__TAURI_INTERNALS__={invoke:async()=>null};
+    backend.getHearingEngineStatus=async()=>({activeModelId:scenario==='no-model'?null:'demo',asrBinaryReady:true,models:[]});
+    backend.prepareHearingMic=async()=>{
+      if(scenario==='denied')throw Error('模拟授权拒绝');
+      if(scenario==='pending'||scenario==='switched-case')await new Promise(resolve=>{window.grant=resolve});
+    };
+    backend.startHearingMicNative=async(...args)=>{window.actions.push('start');window.task=args[6]};
+    backend.switchHearingToLocal=async id=>{if(id!==window.task)throw Error('stale');window.actions.push('local')};
+    backend.stopHearingMicNative=async id=>{window.actions.push('stop');if(scenario==='stop-error')throw Error('模拟停止失败')};
+  },scenario);
+  await click(page,'开启实时转写');
+  const act=()=>page.evaluate(()=>window.actions);
+  if(scenario==='denied'){
+    await page.getByText(/无法开启麦克风/).first().waitFor();
+    assert.doesNotMatch(await page.locator('body').innerText(),/已自动降级|本机离线转写中|云端实时转写中/);
+    assert.deepEqual(await act(),[]);return;
+  }
+  if(scenario==='pending'||scenario==='switched-case'){
+    await page.waitForFunction(()=>!!window.grant);
+    if(scenario==='pending'){
+      await page.getByTitle('删除该场庭审记录').first().evaluate(b=>b.click());
+      await click(page,'删除');
+      await page.getByText(/采音任务尚未结束/).first().waitFor();
+      assert.equal((await read(page,h))[0].id,'s');
+    }else{
+      await page.evaluate(()=>{delete window.__TAURI_INTERNALS__});
+      await switchCase(page,2);
+    }
+    await page.evaluate(()=>window.grant());
+    if(scenario==='switched-case'){
+      await page.getByText(/未启动采音/).first().waitFor();
+      assert.deepEqual(await act(),[]);return;
+    }
+  }
+  await page.getByText('停止转写',{exact:true}).first().waitFor();
+  if(scenario==='stop-error'){
+    await click(page,'停止转写');
+    await page.getByText(/未确认采音已停止/).first().waitFor();
+    assert.equal(await page.getByText('停止转写',{exact:true}).count(),1);return;
+  }
+  if(scenario==='no-model'){
+    await click(page,'停止云端采音');
+    await page.getByText(/未安装本机语音模型/).first().waitFor();
+    assert.deepEqual(await act(),['start','stop']);return;
+  }
+  if(scenario==='offline'){
+    await click(page,'本场切到本机');
+    await page.getByText(/本机离线识别转写中/).first().waitFor();
+    await click(page,'知道了');
+    assert.deepEqual(await act(),['start','local']);
+    assert.equal((await read(page,h))[0].id,'s');
+    assert.match(await page.locator('body').innerText(),/本机离线识别转写中/);
+  }
+  await click(page,'停止转写');
+  await page.getByText('开启实时转写',{exact:true}).first().waitFor();
+  assert.equal((await act()).at(-1),'stop');
+});
+
+test('beta3 onboarding uses settings just flushed by the editor',async t=>{
+  const page=await open(t,{clearfolio_demo_cfg_v1:{initialized:true,rootDir:'',redlineAuthor:'初始署名',aiEngine:'offline',autoOcr:false}});
+  await page.evaluate(async()=>{
+    const {backend}=await import('/src/lib/backend.ts');
+    backend.pickFolder=async()=>'/虚构/新案';
+    const save=backend.saveConfig.bind(backend);
+    backend.saveConfig=async cfg=>{
+      if(!cfg.onboardingComplete)await new Promise(resolve=>window.finishSave=resolve);
+      return save(cfg);
+    };
+  });
+  await page.getByTitle('设置 (⌘,)').click();await click(page,'文档模板与渲染');
+  await page.getByPlaceholder(/例如：张律师/).fill('更新的署名');
+  await click(page,'新建案件');await click(page,'添加文件夹');await click(page,'打开案件');
+  await page.waitForFunction(()=>!!window.finishSave);
+  await page.evaluate(()=>window.finishSave());
+  await page.getByRole('dialog',{name:'新建案件'}).waitFor({state:'hidden'});
+  const cfg=await read(page,'clearfolio_demo_cfg_v1');
+  assert.equal(cfg.onboardingComplete,true);
+  assert.equal(cfg.redlineAuthor,'更新的署名');
+});
+
+test('review3 manual notes stay with their hearing session', async t => {
+  const page = await open(t, {[h]: [session, {...session, id:'other', title:'第二场', lines:[]}]});
+  await click(page,'庭审辅助');
+  const input = page.getByPlaceholder(/^也可手工补充/);
+  await input.fill('第一场未提交笔记');
+  await click(page,'第二场');
+  assert.equal(await input.inputValue(),'');
+  await input.fill('第二场未提交笔记');
+  await click(page,'示例');
+  assert.equal(await input.inputValue(),'第一场未提交笔记');
+  await input.press('Enter');
+  await page.waitForFunction(k=>localStorage[k].includes('第一场未提交笔记'),h);
+  assert.equal((await read(page,h))[1].lines.length,0);
+});
+
+test('review3 a new utterance survives saving a correction to the last line', async t=>{
+  const page=await open(t,{[h]:[{...session,lines:[]}]});
+  await click(page,'庭审辅助');
+  const field=page.getByPlaceholder(/^也可手工补充/);
+  await field.fill('修改前的发言'); await field.press('Enter');
+  await page.getByTitle('修改本条识别文字').first().evaluate(b=>b.click());
+  const edit=page.locator('input:focus');
+  await edit.fill('已修正的发言');
+  await field.fill('继续发言');await field.press('Enter');
+  await page.waitForFunction(k=>localStorage[k].includes('继续发言'),h);
+  await page.getByRole('button',{name:'保存',exact:true}).first().click();
+  await page.waitForFunction(k=>localStorage[k].includes('已修正的发言'),h);
+  assert.match(JSON.stringify(await read(page,h)),/继续发言/);
+});
+
+test('review3 a late stop cannot create a hearing in the new case', async t=>{
+  const page=await open(t);
+  await click(page,'庭审辅助');
+  await page.evaluate(async()=>{
+    const {backend}=await import('/src/lib/backend.ts');
+    window.__TAURI_INTERNALS__={invoke:async()=>null};
+    backend.getHearingEngineStatus=async()=>({activeModelId:'mock',asrBinaryReady:true});
+    backend.prepareHearingMic=backend.startHearingMicNative=async()=>{};
+    backend.stopHearingMicNative=()=>new Promise(resolve=>window.finishStop=resolve);
+  });
+  await click(page,'开启实时转写');
+  await page.getByText('停止转写',{exact:true}).waitFor();
+  await click(page,'新建庭审');
+  await page.waitForFunction(()=>!!window.finishStop);
+  await page.evaluate(()=>{delete window.__TAURI_INTERNALS__});
+  await switchCase(page,2);
+  const k=h.replace('case-1','case-2');
+  await page.waitForFunction(k=>!!localStorage[k],k);
+  const before=await read(page,k);
+  await page.evaluate(()=>window.finishStop());
+  await page.waitForFunction(()=>!document.body.innerText.includes('正在停止采音'));
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.deepEqual(await read(page,k),before);
+});
+
+test('review3 interest copy uses the visible basis and rejects sub-fen amounts',async t=>{
+  const page=await open(t);
+  await page.getByTitle(/^案卷实务工具箱/).click();await click(page,'利息 / 违约金计算器');
+  const principal=page.getByLabel('本金基数（元）');
+  await page.getByLabel('计息方式').selectOption('delay_double');
+  await page.getByLabel('年计息天数').selectOption('360');
+  await principal.fill('0.004');
+  assert.equal(await principal.getAttribute('aria-invalid'),'true');
+  assert.equal(await page.getByText('复制分段明细',{exact:true}).count(),0);
+  await principal.fill('１０，０００．００');
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,
+    value:{writeText:async text=>{window.copied=text}}}));
+  await click(page,'复制分段明细');
+  assert.match(await page.evaluate(()=>window.copied),/折合年化 6\.3%/);
+});

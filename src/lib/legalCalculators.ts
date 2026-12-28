@@ -2,7 +2,7 @@ import { roundedProduct } from './decimalInterest';
 // Offline PRC Legal Calculators & Text Diff Utilities for Folion
 // Strictly deterministic formulas based on current PRC statutes & judicial interpretations.
 
-// 1. Historical PBOC LPR Rates (2019-08-20 to 2026) — [effectiveDate, lpr1y%, lpr5y%]
+// 1. Offline LPR rate changes from 2019-08-20 — [effectiveDate, lpr1y%, lpr5y%]
 export const LPR_HISTORY: [string, number, number][] = [
   ['2019-08-20', 4.25, 4.85],
   ['2019-09-20', 4.20, 4.85],
@@ -63,8 +63,14 @@ function daysBetween(a: Date, b: Date): number {
   return Math.max(0, Math.round((b.getTime() - a.getTime()) / 86400000));
 }
 
+function toFen(value: number) {
+  const fen = roundedProduct([value, 100], 1, 0);
+  return Number.isSafeInteger(fen) && fen / 100 === value ? fen : NaN;
+}
+
 function addMoney(a: number, b: number) {
-  return (roundedProduct([a, 100], 1, 0) + roundedProduct([b, 100], 1, 0)) / 100;
+  const total = toFen(a) + toFen(b);
+  return toFen(total / 100) === total ? total / 100 : NaN;
 }
 
 export function calculateInterest(opts: {
@@ -78,10 +84,11 @@ export function calculateInterest(opts: {
 }): InterestCalcResult | null {
   const d0 = parseIsoDate(opts.startDate);
   const d1 = parseIsoDate(opts.endDate);
-  if (!d0 || !d1 || d1 <= d0 || !Number.isFinite(opts.principal) || opts.principal <= 0) {
+  if (!d0 || !d1 || d1 <= d0 || !Number.isFinite(toFen(opts.principal)) || opts.principal <= 0) {
     return null;
   }
 
+  if (opts.yearBasis !== 365 && opts.yearBasis !== 360) return null;
   if (opts.mode.startsWith('custom_') && (!Number.isFinite(opts.customRate) || opts.customRate < 0)) return null;
   if (opts.mode.startsWith('lpr') && (!Number.isFinite(opts.multiplier) || opts.multiplier <= 0)) return null;
   const totalDays = daysBetween(d0, d1);
@@ -90,11 +97,12 @@ export function calculateInterest(opts: {
   if (opts.mode === 'delay_double') {
     // 迟延履行期间加倍部分债务利息：日万分之1.75（《民诉法》第264条及最高法解释）
     const interest = roundedProduct([opts.principal, 1.75, totalDays], 10000);
+    if (!Number.isFinite(addMoney(opts.principal, interest))) return null;
     segments.push({
       start: opts.startDate,
       end: opts.endDate,
       days: totalDays,
-      annualRatePct: +(0.000175 * 365 * 100).toFixed(4),
+      annualRatePct: +(0.000175 * opts.yearBasis * 100).toFixed(4),
       interest,
     });
     return {
@@ -102,7 +110,7 @@ export function calculateInterest(opts: {
       totalInterest: interest,
       principalPlusInterest: addMoney(opts.principal, interest),
       segments,
-      formulaNote: `按日万分之1.75（迟延履行加倍利息）计 ${totalDays} 天`,
+      formulaNote: `按日万分之1.75（迟延履行加倍利息）计 ${totalDays} 天，年化按 ${opts.yearBasis} 天折算`,
     };
   }
 
@@ -110,6 +118,7 @@ export function calculateInterest(opts: {
     // customRate = 万分之几（例如填 5 代表日万分之五）
     const dailyRate = opts.customRate / 10000;
     const interest = roundedProduct([opts.principal, opts.customRate, totalDays], 10000);
+    if (!Number.isFinite(addMoney(opts.principal, interest))) return null;
     segments.push({
       start: opts.startDate,
       end: opts.endDate,
@@ -122,12 +131,13 @@ export function calculateInterest(opts: {
       totalInterest: interest,
       principalPlusInterest: addMoney(opts.principal, interest),
       segments,
-      formulaNote: `按每日万分之${opts.customRate}计 ${totalDays} 天`,
+      formulaNote: `按每日万分之${opts.customRate}计 ${totalDays} 天，年化按 ${opts.yearBasis} 天折算`,
     };
   }
 
   if (opts.mode === 'custom_annual') {
     const interest = roundedProduct([opts.principal, opts.customRate, totalDays], 100 * opts.yearBasis);
+    if (!Number.isFinite(addMoney(opts.principal, interest))) return null;
     segments.push({
       start: opts.startDate,
       end: opts.endDate,
@@ -170,6 +180,7 @@ export function calculateInterest(opts: {
     const effAnnualPct = Number((baseRate * mult).toPrecision(15));
     const segInt = roundedProduct([opts.principal, baseRate, mult, days], 100 * opts.yearBasis);
     totalInterest = addMoney(totalInterest, segInt);
+    if (!Number.isFinite(addMoney(opts.principal, totalInterest))) return null;
     segments.push({
       start: fmtDate(segStart),
       end: fmtDate(segEnd),
@@ -179,12 +190,15 @@ export function calculateInterest(opts: {
     });
   }
 
+  const lastRate = LPR_HISTORY[LPR_HISTORY.length - 1][0];
+  const assumption = opts.endDate > lastRate
+    ? `。离线表最后一条记录为 ${lastRate}，此后沿用该利率，请核对实际期间的利率变动` : '';
   return {
     totalDays,
     totalInterest,
     principalPlusInterest: addMoney(opts.principal, totalInterest),
     segments,
-    formulaNote: `按全国银行间同业拆借中心${opts.mode === 'lpr5y' ? '5年期以上' : '1年期'} LPR × ${mult} 倍分段计息（${opts.yearBasis}天/年）`,
+    formulaNote: `按全国银行间同业拆借中心${opts.mode === 'lpr5y' ? '5年期以上' : '1年期'} LPR × ${mult} 倍分段计息（${opts.yearBasis}天/年）${assumption}`,
   };
 }
 

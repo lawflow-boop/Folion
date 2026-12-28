@@ -1,8 +1,8 @@
 <p align="center"><img src="public/folion-egret.png" width="80" alt="Folion egret"></p>
 
 <h1 align="center">Folion（案界）</h1>
-<p align="center">A local case workspace for litigation and arbitration lawyers<br>macOS · Apple Silicon · 1.0.0-beta.2</p>
-<p align="center"><a href="README.md">简体中文</a> · <a href="RELEASE.md">Release notes</a> · <a href="https://github.com/lawflow-boop/Folion/releases/tag/v1.0.0-beta.2">Download</a> · <a href="SECURITY.md">Security</a></p>
+<p align="center">A local case workspace for litigation and arbitration lawyers<br>macOS · Apple Silicon · 1.0.0-beta.3</p>
+<p align="center"><a href="README.md">简体中文</a> · <a href="RELEASE.md">Release notes</a> · <a href="https://github.com/lawflow-boop/Folion/releases">Download</a> · <a href="SECURITY.md">Security</a></p>
 
 Folion works with case folders on your Mac. Open a contract and a pleading side by side, search for a payment condition, follow a hit back to the source, and copy the relevant passage with its citation.
 
@@ -12,7 +12,7 @@ Folion works with case folders on your Mac. Open a contract and a pleading side 
 
 ## Install the public beta
 
-1. Use an Apple Silicon Mac running macOS 13 or later. Download the DMG and checksum file for the **v1.0.0-beta.2** pre-release from [Releases](https://github.com/lawflow-boop/Folion/releases).
+1. Use an Apple Silicon Mac running macOS 13 or later. Download the DMG and checksum file for the latest available pre-release from [Releases](https://github.com/lawflow-boop/Folion/releases).
 2. Run `shasum -a 256 -c SHA256SUMS.txt` in the download folder. Check that the filename matches and the result is `OK`. Open the image and drag `Folion Beta.app` to Applications.
 3. This build has an ad hoc signature and has not been notarized by Apple. macOS may block it. Stop if the source or checksum is uncertain. Source build instructions are below.
 4. Start with copies of your documents. On first launch, choose 添加文件夹 to open one local case folder, or choose 跳过 to add one later. Staged files stay in application storage for new installations. Keep independent backups of your originals.
@@ -41,6 +41,10 @@ The toolbox includes ten tools for calculations, deadlines, evidence preparation
 Allow microphone access when you first start live transcription or voice enrollment. If you previously denied access, enable Folion Beta under System Settings → Privacy & Security → Microphone and reopen the app. If the meter stays at zero, check the selected device and input level under Sound → Input.
 
 Record notes by session, label speakers, consult evidence and compare transcripts. You can type notes without a speech model. Download models under 庭审与语音 for local recognition. Audio file import requires an offline model. Use recording and transcription only for simulations or where authorized.
+
+During cloud transcription, select 本场切到本机 to continue locally in the same session. This shortcut applies to the current recording only. Selecting local recognition in settings also changes the default. A new cloud provider takes effect on the next recording.
+
+Download the offline model in advance. If the cloud connection fails, Folion switches to local recognition and turns off automatic reply suggestions. If the local engine or model is unavailable, capture stops with a warning. Check the transcript around the switch. Pending cloud results may be incomplete, and previously sent audio cannot be recalled.
 
 ![Fictional hearing notes and evidence navigation](docs/assets/screenshot-hearing.png)
 

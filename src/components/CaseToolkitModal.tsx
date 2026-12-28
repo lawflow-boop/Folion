@@ -1,7 +1,7 @@
 import { DuplicateScanPanel } from './DuplicateScanPanel';
 import { deadlineCalendar } from '../lib/deadlineCalendar';
 import { copyText } from '../lib/clipboard';
-import { parseInterestInput } from '../lib/decimalInterest';
+import { parseInterestInput, parsePrincipal } from '../lib/decimalInterest';
 import { requireExportReview, runOpinionReview } from '../lib/opinionReview';
 import { useScopedState } from '../hooks/useScopedState';
 import React, { useEffect, useMemo, useState } from 'react';
@@ -248,7 +248,7 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
   const [intCustomRate, setIntCustomRate] = useState('5'); // % or 万分之几
   const [intYearBasis, setIntYearBasis] = useState<360 | 365>(365);
 
-  const principal = parseInterestInput(intPrincipal, true);
+  const principal = parsePrincipal(intPrincipal);
   const multiplier = parseInterestInput(intMult);
   const customRate = parseInterestInput(intCustomRate);
   const badPrincipal = !Number.isFinite(principal) || principal <= 0;
@@ -928,7 +928,7 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
 
               {(badPrincipal || badMultiplier || badRate) && (
                 <div role="alert" id="interest-errors" className="text-[11.5px] text-[var(--danger)]">
-                  {badPrincipal && '请输入大于零的本金。'}
+                  {badPrincipal && '请输入大于零、精确到分且未超出计算范围的本金。'}
                   {badMultiplier && '请输入大于零的 LPR 倍数。'}
                   {badRate && '请输入非负数字作为利率，无需填写单位。'}
                 </div>
@@ -936,6 +936,14 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
               {intMode.startsWith('lpr') && intStart && intStart < LPR_HISTORY[0][0] && (
                 <div role="alert" className="tabular text-[11.5px] text-[var(--danger)]">
                   内置 LPR 数据始于 {LPR_HISTORY[0][0]}，请调整起算日或选用自定义利率。
+                </div>
+              )}
+              {!interestRes && !badPrincipal && !badRate && !badMultiplier &&
+                !(intMode.startsWith('lpr') && intStart && intStart < LPR_HISTORY[0][0]) && (
+                <div role="alert" className="text-[11.5px] text-[var(--danger)]">
+                  {!parseIsoDate(intStart) || !parseIsoDate(intEnd) || intEnd <= intStart
+                    ? '请填写有效的起止日期，截止日期应晚于起算日期。'
+                    : '计算结果超出精确到分的范围，请检查本金和利率。'}
                 </div>
               )}
               {interestRes && (
@@ -2117,7 +2125,7 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
                     本机数据区 AES-256 加密备份与换机恢复
                   </div>
                   <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                    一键加密打包本机批注截图、AI 历史对话、声纹、庭审笔录及多程序记录（PBKDF2 10万次 + AES-256-CBC），不入同步盘，换新 Mac 输入密码即可恢复。
+                    一键加密打包本机批注截图、AI 历史对话、庭审笔录及多程序记录（PBKDF2 10万次 + AES-256-CBC），不入同步盘，换新 Mac 输入密码即可恢复。声纹不随备份转移，请在新设备重新录入。
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">

@@ -805,19 +805,16 @@ fn link_local_folder(root_dir: &str, folder: &Path, sources: &[PathBuf]) -> Resu
         incoming.push(original);
     }
     let mut case = crate::build_case_summary(&canon)?;
-    static LINKS: Mutex<()> = Mutex::new(());
     {
-        let _lock = LINKS.lock().map_err(|_| "暂时无法更新关联案件列表")?;
-        let mut linked: Vec<String> = match fs::read(crate::linked_cases_path()?) {
-            Ok(data) => serde_json::from_slice(&data).map_err(|e| format!("关联案件列表异常：{e}"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.to_string()),
-        };
+        // Link, unlink and unhide share the same cross-process registry lock.
+        let _lock = crate::identity_audit::lock_registry(&app_support_dir()?)?;
+        let mut linked = crate::load_linked_cases()?;
+        let hidden = crate::load_hidden_cases()?;
         if !linked.iter().any(|p| p == &case.path || expand_tilde(p).canonicalize().ok().as_ref() == Some(&canon)) {
             linked.push(case.path.clone());
             crate::save_linked_cases(&linked)?;
         }
-        crate::unhide_case(&canon)?;
+        crate::unhide_locked(&canon, hidden)?;
     }
     if !incoming.is_empty() {
         copy_batch(&incoming, &canon).map_err(|e| format!("案件已关联，{e}"))?;

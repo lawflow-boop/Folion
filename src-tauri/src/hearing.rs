@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +70,8 @@ pub struct HearingEngineStatus {
     pub models: Vec<AsrModelInfo>,
     pub active_model_id: Option<String>,
     pub voiceprint_registered: bool,
+    pub voiceprint_legacy: bool,
+    pub voiceprint_error: Option<String>,
     pub voiceprint_label: String,
 }
 
@@ -165,6 +167,35 @@ fn find_asr_binary(app: &AppHandle) -> Option<(PathBuf, PathBuf)> {
         }
     }
     None
+}
+
+// Device release precedes the final transcription. Keep the model in use
+// until the worker has drained its queue, including across app processes.
+fn model_lease(dir: &Path, exclusive: bool) -> Result<fs::File, String> {
+    let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(dir.join(".asr-use.lock")).map_err(|e| format!("模型使用状态检查失败：{e}"))?;
+    if exclusive {
+        file.try_lock().map_err(|_| "模型正在使用，请等待录音及末段转写完成")?;
+    } else {
+        file.try_lock_shared().map_err(|_| "正在更新模型，请稍后重试")?;
+    }
+    Ok(file)
+}
+
+#[test]
+fn model_cannot_be_removed_during_transcription_tail() {
+    let dir = app_support_dir().unwrap().join("model-lease-test");
+    fs::create_dir_all(&dir).unwrap();
+    let tail = model_lease(&dir, false).unwrap();
+    let import = model_lease(&dir, false).unwrap();
+    assert!(model_lease(&dir, true).is_err());
+    drop(import);
+    assert!(model_lease(&dir, true).is_err());
+    drop(tail);
+    let removal = model_lease(&dir, true).unwrap();
+    assert!(model_lease(&dir, false).is_err());
+    drop(removal);
+    assert!(model_lease(&dir, false).is_ok());
 }
 
 fn pick_active_model(models_dir: &Path) -> Option<(String, PathBuf)> {
@@ -412,12 +443,14 @@ fn parse_wav_pcm16(wav: &[u8]) -> Result<(Vec<f32>, u32), String> {
         ]) as usize;
         pos += 8;
         if pos + chunk_size > wav.len() {
-            if chunk_id == b"data" {
-                data_slice = Some(&wav[pos..]);
-            }
-            break;
+            return Err("WAV 数据不完整，请核对音频文件".into());
         }
         if chunk_id == b"fmt " && chunk_size >= 16 {
+            let encoding = u16::from_le_bytes([wav[pos], wav[pos + 1]]);
+            let bits = u16::from_le_bytes([wav[pos + 14], wav[pos + 15]]);
+            if encoding != 1 || bits != 16 {
+                return Err("仅支持 16 位 PCM 格式的 WAV 数据".into());
+            }
             channels = u16::from_le_bytes([wav[pos + 2], wav[pos + 3]]);
             sample_rate = u32::from_le_bytes([
                 wav[pos + 4],
@@ -438,6 +471,9 @@ fn parse_wav_pcm16(wav: &[u8]) -> Result<(Vec<f32>, u32), String> {
     }
     let ch = channels as usize;
     let frame_bytes = ch * 2;
+    if raw.len() % frame_bytes != 0 {
+        return Err("WAV 末帧不完整，请核对音频文件".into());
+    }
     let num_frames = raw.len() / frame_bytes;
     let mut samples = Vec::with_capacity(num_frames);
     for i in 0..num_frames {
@@ -793,10 +829,10 @@ pub fn get_hearing_engine_status(app: AppHandle) -> Result<HearingEngineStatus, 
         None => (false, String::new()),
     };
 
-    let vp = voiceprint_file()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<StoredVoiceprint>(&s).ok());
+    let (vp, voiceprint_legacy, voiceprint_error) = match voiceprint::load() {
+        Ok((value, legacy)) => (value, legacy, None),
+        Err(error) => (None, false, Some(error)),
+    };
 
     Ok(HearingEngineStatus {
         asr_binary_ready,
@@ -804,6 +840,8 @@ pub fn get_hearing_engine_status(app: AppHandle) -> Result<HearingEngineStatus, 
         models,
         active_model_id,
         voiceprint_registered: vp.is_some(),
+        voiceprint_legacy,
+        voiceprint_error,
         voiceprint_label: vp.map(|v| v.label).unwrap_or_default(),
     })
 }
@@ -944,11 +982,14 @@ pub async fn download_asr_model(app: AppHandle, model_id: String) -> Result<Stri
 
 #[tauri::command]
 pub fn delete_asr_model(model_id: String) -> Result<(), String> {
+    if live::in_use() { return Err("正在使用麦克风，请在本场结束后移除模型".into()); }
     let spec = MODEL_SPECS
         .iter()
         .find(|(id, _, _, _, _)| *id == model_id)
         .ok_or_else(|| "未知模型".to_string())?;
-    let p = models_asr_dir()?.join(spec.2);
+    let models_dir = models_asr_dir()?;
+    let _exclusive = model_lease(&models_dir, true)?;
+    let p = models_dir.join(spec.2);
     if p.exists() {
         fs::remove_file(p).map_err(|e| format!("删除模型失败: {e}"))?;
     }
@@ -957,6 +998,7 @@ pub fn delete_asr_model(model_id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn register_my_voiceprint(app: AppHandle, wav_base64: String, speaker_label: String) -> Result<String, String> {
+    let _lease = model_lease(&models_asr_dir()?, false)?;
     let wav = decode_base64(&wav_base64)?;
     let (samples, sr) = parse_wav_pcm16(&wav)?;
     if rms_energy(&samples) < 0.002 {
@@ -973,18 +1015,13 @@ pub fn register_my_voiceprint(app: AppHandle, wav_base64: String, speaker_label:
         embedding: emb,
         created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
-    let json = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
-    crate::m2::atomic_write_text(&voiceprint_file()?, &json).map_err(|e| format!("保存我方声纹失败: {e}"))?;
+    voiceprint::save(&stored)?;
     Ok(label)
 }
 
 #[tauri::command]
 pub fn delete_my_voiceprint() -> Result<(), String> {
-    let p = voiceprint_file()?;
-    if p.exists() {
-        fs::remove_file(p).map_err(|e| format!("删除声纹失败: {e}"))?;
-    }
-    Ok(())
+    voiceprint::delete()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1039,11 +1076,7 @@ fn assign_speaker_for_chunk(
     let cluster_threshold = if is_neural { 0.50 } else { 0.84 };
 
     // 1. Check voluntary registered our-side voiceprint first
-    let my_vp = voiceprint_file()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<StoredVoiceprint>(&s).ok());
-
+    let my_vp = voiceprint::load().ok().and_then(|(vp, _)| vp);
     if let Some(vp) = my_vp {
         let legacy = (is_neural && vp.embedding.len() == 32)
             .then(|| extract_voiceprint_embedding(audio.0, audio.1));
@@ -1149,6 +1182,7 @@ pub async fn transcribe_hearing_chunk(
 ) -> Result<HearingUtteranceResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let models_dir = models_asr_dir()?;
+        let _lease = model_lease(&models_dir, false)?;
         let (_, model_path) = pick_active_model(&models_dir).ok_or_else(|| {
             "尚未下载中文离线语音模型，请先前往「设置 → 庭审与语音」一键下载".to_string()
         })?;
@@ -1176,10 +1210,11 @@ pub async fn transcribe_hearing_chunk(
         let tmp_dir = app_support_dir()?.join("vault").join("_asr_tmp");
         fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
         let wav_path = tmp_dir.join(format!("chunk_{}.wav", Uuid::new_v4()));
+        let cleanup = TemporaryWav(&wav_path);
         fs::write(&wav_path, &wav).map_err(|e| e.to_string())?;
 
         let text = run_whisper_on_wav(&app, &model_path, &wav_path, None);
-        let _ = fs::remove_file(&wav_path);
+        drop(cleanup);
         let text = text?;
 
         if text.trim().is_empty() {
@@ -1249,6 +1284,24 @@ pub fn relabel_hearing_cluster(
     Ok(())
 }
 
+// Used only for generated paths in the private ASR scratch directory.
+struct TemporaryWav<'a>(&'a Path);
+impl Drop for TemporaryWav<'_> {
+    fn drop(&mut self) { let _ = fs::remove_file(self.0); }
+}
+
+#[test]
+fn failed_audio_conversion_does_not_leave_partial_audio() {
+    let path = app_support_dir().unwrap().join("partial-conversion.wav");
+    let simulate_failure = || -> Result<(), String> {
+        let _cleanup = TemporaryWav(&path);
+        fs::write(&path, b"partial").unwrap();
+        Err("conversion failed".into())
+    };
+    assert!(simulate_failure().is_err());
+    assert!(!path.exists());
+}
+
 fn write_pcm16_wav(samples: &[f32], sample_rate: u32, path: &Path) -> Result<(), String> {
     let data_bytes = (samples.len() * 2) as u32;
     let mut buf = Vec::with_capacity(44 + data_bytes as usize);
@@ -1269,6 +1322,24 @@ fn write_pcm16_wav(samples: &[f32], sample_rate: u32, path: &Path) -> Result<(),
         buf.extend_from_slice(&v.to_le_bytes());
     }
     fs::write(path, buf).map_err(|e| format!("写入分片 WAV 失败: {e}"))
+}
+
+fn live_recognizer_input(samples: &[f32]) -> Option<std::borrow::Cow<'_, [f32]>> {
+    if samples.is_empty() || rms_energy(samples) < 0.004 { return None; }
+    if samples.len() >= 16000 { return Some(std::borrow::Cow::Borrowed(samples)); }
+    let mut input = samples.to_vec();
+    input.resize(16000, 0.0);
+    Some(std::borrow::Cow::Owned(input))
+}
+
+#[test]
+fn short_live_tail_is_padded_only_for_recognition() {
+    let tail = vec![0.03; 4800];
+    let input = live_recognizer_input(&tail).unwrap();
+    assert_eq!(input.len(), 16000);
+    assert_eq!(&input[..4800], &tail);
+    assert!(input[4800..].iter().all(|v| *v == 0.0));
+    assert!(live_recognizer_input(&[0.0; 4800]).is_none());
 }
 
 // Resolve all speech segments before changing speaker clusters. Positions refer
@@ -1321,6 +1392,7 @@ pub async fn transcribe_imported_audio(
             return Err("所选录音文件不存在".into());
         }
         let models_dir = models_asr_dir()?;
+        let _lease = model_lease(&models_dir, false)?;
         let (_, model_path) = pick_active_model(&models_dir).ok_or_else(|| {
             "尚未下载中文离线语音模型，请先前往「设置 → 庭审与语音」一键下载".to_string()
         })?;
@@ -1328,6 +1400,7 @@ pub async fn transcribe_imported_audio(
         let tmp_dir = app_support_dir()?.join("vault").join("_asr_tmp");
         fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
         let full_wav = tmp_dir.join(format!("import_{}.wav", Uuid::new_v4()));
+        let cleanup = TemporaryWav(&full_wav);
 
         // macOS built-in afconvert: works on 100% of Macs with ZERO external dependencies!
         let conv = Command::new("/usr/bin/afconvert")
@@ -1344,15 +1417,14 @@ pub async fn transcribe_imported_audio(
         }
 
         let wav_bytes = fs::read(&full_wav).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&full_wav);
+        drop(cleanup);
         let (samples, sr) = parse_wav_pcm16(&wav_bytes)?;
 
         let segments = collect_import_segments(&samples, sr, |seg_idx, chunk| {
             let seg_wav = tmp_dir.join(format!("seg_{}_{}.wav", Uuid::new_v4(), seg_idx));
+            let _cleanup = TemporaryWav(&seg_wav);
             write_pcm16_wav(chunk, sr, &seg_wav)?;
-            let result = run_whisper_on_wav(&app, &model_path, &seg_wav, None);
-            let _ = fs::remove_file(&seg_wav);
-            result
+            run_whisper_on_wav(&app, &model_path, &seg_wav, None)
         })?;
         let mut results = Vec::new();
         let mut prev_role = String::new();
@@ -1447,10 +1519,17 @@ fn microphone_requires_explicit_os_approval() {
 }
 
 static MIC_DEVICE: Mutex<()> = Mutex::new(());
-static LIVE_MIC_STOP: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+mod live;
+mod voiceprint;
 
-fn live_mic_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
-    LIVE_MIC_STOP.get_or_init(|| Mutex::new(None))
+#[tauri::command]
+pub async fn prepare_hearing_mic() -> Result<(), String> {
+    authorize_microphone().await
+}
+
+#[tauri::command]
+pub async fn switch_hearing_to_local(task_id: String) -> Result<(), String> {
+    live::change(task_id, true).await
 }
 
 fn resample_to_16k(mono: &[f32], src_rate: u32) -> Vec<f32> {
@@ -1644,6 +1723,7 @@ pub async fn record_my_voiceprint_native(
     tauri::async_runtime::spawn_blocking(move || {
         let buf = Arc::new(Mutex::new(Vec::<f32>::new()));
         let peak = Arc::new(Mutex::new(0.0f32));
+        let _lease = model_lease(&models_asr_dir()?, false)?;
         let _mic = MIC_DEVICE.try_lock().map_err(|_| "麦克风正在使用中，请先停止采音")?;
         let (stream, sr) = build_cpal_mono_stream(buf.clone(), peak.clone())?;
 
@@ -1685,8 +1765,7 @@ pub async fn record_my_voiceprint_native(
             embedding: emb,
             created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         };
-        let json = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
-        crate::m2::atomic_write_text(&voiceprint_file()?, &json).map_err(|e| format!("保存我方声纹失败: {e}"))?;
+        voiceprint::save(&stored)?;
         Ok(format!(
             "已成功录入我方声纹（{} · {}）",
             label,
@@ -1698,13 +1777,8 @@ pub async fn record_my_voiceprint_native(
 }
 
 #[tauri::command]
-pub fn stop_hearing_mic_native() -> Result<(), String> {
-    if let Ok(mut slot) = live_mic_slot().lock() {
-        if let Some(flag) = slot.take() {
-            flag.store(true, Ordering::SeqCst);
-        }
-    }
-    Ok(())
+pub async fn stop_hearing_mic_native(task_id: String) -> Result<(), String> {
+    live::change(task_id, false).await
 }
 
 fn ensure_cloud_asr_bridge_script() -> Result<PathBuf, String> {
@@ -1763,6 +1837,7 @@ pub struct CloudAsrTestResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HearingEngineFallbackEvent {
+    pub task_id: String,
     pub reason: String,
     pub active_engine: String,
 }
@@ -1839,6 +1914,7 @@ pub async fn start_hearing_mic_native(
     case_id: Option<String>,
     proceeding_id: Option<String>,
     task_id: Option<String>,
+    expected_engine: String,
 ) -> Result<(), String> {
     let bound_case_id = case_id;
     let bound_proceeding_id = proceeding_id;
@@ -1861,33 +1937,37 @@ pub async fn start_hearing_mic_native(
         _ => None,
     };
 
+    if expected_engine != cloud_provider.unwrap_or("local") {
+        return Err("转写设置已变化，请确认当前引擎后重新开启".into());
+    }
     let models_dir = models_asr_dir()?;
-    let local_model_opt = pick_active_model(&models_dir).map(|(_, p)| p);
+    let model_reader = model_lease(&models_dir, false)?;
+    let local_model_opt = find_asr_binary(&app).and_then(|_| pick_active_model(&models_dir)).map(|(_, p)| p);
     if cloud_provider.is_none() && local_model_opt.is_none() {
         return Err(
-            "尚未下载中文离线语音模型，且未配置云端转写接口；请先前往「设置 → 庭审与语音」下载本机模型或配置讯飞/通义听悟"
+            "本机语音引擎或模型不可用，且未配置云端转写接口；请先前往「设置 → 庭审与语音」下载本机模型或配置讯飞/通义听悟"
                 .to_string(),
         );
     }
 
-    // Never start a cloud task or displace a live session before authorization.
+    let tmp_dir = app_support_dir()?.join("vault").join("_asr_tmp");
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("无法准备临时音频目录：{e}"))?;
+    let lease = live::Control::claim(bound_task_id.clone(), cloud_provider.is_none(), local_model_opt.is_some())?;
+    let task = lease.0.clone();
     authorize_microphone().await?;
 
-    // Stop any previous live mic session cleanly
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut slot = live_mic_slot().lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(old) = slot.replace(stop_flag.clone()) {
-            old.store(true, Ordering::SeqCst);
-        }
-    }
+    let stop_flag = task.stop.clone();
 
     // Verify mic can open synchronously before spawning background worker so errors surface immediately
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     let cancel_init = stop_flag.clone();
     std::thread::spawn(move || {
-        let device_guard = MIC_DEVICE.lock().unwrap_or_else(|err| err.into_inner());
+        let device_lease = lease;
+        let Ok(device_guard) = MIC_DEVICE.try_lock() else {
+            let _ = init_tx.send(Err("麦克风正在使用中，请等待声纹录入完成后重试".into()));
+            return;
+        };
         if stop_flag.load(Ordering::SeqCst) {
             let _ = init_tx.send(Err("采音已取消".into()));
             return;
@@ -1935,137 +2015,78 @@ pub async fn start_hearing_mic_native(
             },
         );
 
-        let tmp_dir = match app_support_dir() {
-            Ok(d) => d.join("vault").join("_asr_tmp"),
-            Err(_) => return,
-        };
-        let _ = fs::create_dir_all(&tmp_dir);
-
-        // Optional Cloud Streaming ASR Bridge + Automatic Fallback to Local Offline Engine
-        let cloud_active = Arc::new(AtomicBool::new(false));
-        let mut cloud_child: Option<std::process::Child> = None;
-        let mut cloud_stdin: Option<std::process::ChildStdin> = None;
-
-        if let Some(provider) = cloud_provider {
-            if let Ok(script) = ensure_cloud_asr_bridge_script() {
-                let py = find_python3_bin();
-                let spawn_res = Command::new(&py)
-                    .arg(&script)
-                    .arg("stream")
-                    .arg(provider)
-                    .env("CF_XFYUN_APP_ID", ws_cfg.xfyun_app_id.trim())
-                    .env("CF_XFYUN_API_KEY", ws_cfg.xfyun_api_key.trim())
-                    .env("CF_TINGWU_AK_ID", ws_cfg.tingwu_access_key_id.trim())
-                    .env("CF_TINGWU_AK_SECRET", ws_cfg.tingwu_access_key_secret.trim())
-                    .env("CF_TINGWU_APP_KEY", ws_cfg.tingwu_app_key.trim())
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn();
-
-                match spawn_res {
-                    Ok(mut child) => {
-                        cloud_stdin = child.stdin.take();
-                        let stdout = child.stdout.take();
-                        cloud_child = Some(child);
-                        cloud_active.store(true, Ordering::SeqCst);
-
-                        if let Some(out) = stdout {
-                            let reader_app = app.clone();
-                            let reader_session = session_id.clone();
-                            let reader_case_id = bound_case_id.clone();
-                            let reader_proc_id = bound_proceeding_id.clone();
-                            let reader_task_id = bound_task_id.clone();
-                            let reader_cloud_active = cloud_active.clone();
-                            let reader_stop = stop_flag.clone();
-                            let has_local_fallback = local_model_opt.is_some();
-                            let provider_label = if provider == "xfyun" {
-                                "讯飞 RTASR"
-                            } else {
-                                "阿里云通义听悟"
-                            };
-                            std::thread::spawn(move || {
-                                let br = BufReader::new(out);
-                                for line in br.lines().flatten() {
-                                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-                                        continue;
-                                    };
-                                    let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                                    if kind == "utterance" {
-                                        let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                                        let spk_id = v.get("speakerId").and_then(|x| x.as_str()).unwrap_or("cloud-1");
-                                        if !txt.is_empty() {
-                                            let (cluster_id, speaker_label, speaker_role) =
-                                                resolve_cloud_speaker_label(&reader_session, spk_id);
-                                            let _ = reader_app.emit(
-                                                "clearfolio://hearing-utterance",
-                                                HearingUtteranceResult {
-                                                    skipped: false,
-                                                    text: txt,
-                                                    cluster_id,
-                                                    speaker_label,
-                                                    speaker_role,
-                                                    match_reason: format!("云端实时流式（{}）", provider_label),
-                                                    time: Local::now().format("%H:%M:%S").to_string(),
-                                                    relabel_cluster: None,
-                                                    case_id: reader_case_id.clone(),
-                                                    proceeding_id: reader_proc_id.clone(),
-                                                    session_id: Some(reader_session.clone()),
-                                                    task_id: Some(reader_task_id.clone()),
-                                                },
-                                            );
-                                        }
-                                    } else if kind == "error" {
-                                        let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("云端连接中断");
-                                        reader_cloud_active.store(false, Ordering::SeqCst);
-                                        if !reader_stop.load(Ordering::SeqCst) {
-                                            let _ = reader_app.emit(
-                                                "clearfolio://hearing-engine-fallback",
-                                                HearingEngineFallbackEvent {
-                                                    reason: format!("{}异常（{}）", provider_label, msg),
-                                                    active_engine: if has_local_fallback {
-                                                        "local".to_string()
-                                                    } else {
-                                                        "none".to_string()
-                                                    },
-                                                },
-                                            );
-                                        }
-                                        break;
-                                    }
-                                }
-                                // If stdout closed unexpectedly while recording is still active, trigger fallback
-                                if reader_cloud_active.swap(false, Ordering::SeqCst)
-                                    && !reader_stop.load(Ordering::SeqCst)
-                                {
+        // Keep PCM in the capture buffer until the server acknowledges the stream.
+        let mut bridge = None;
+        if let Some(provider) = cloud_provider.filter(|_| !task.wants_local()) {
+            let spawned = ensure_cloud_asr_bridge_script().and_then(|script| {
+                let mut cmd = Command::new(find_python3_bin());
+                cmd.arg(script).arg("stream").arg(provider);
+                if provider == "xfyun" {
+                    cmd.env("CF_XFYUN_APP_ID", ws_cfg.xfyun_app_id.trim())
+                        .env("CF_XFYUN_API_KEY", ws_cfg.xfyun_api_key.trim());
+                } else {
+                    cmd.env("CF_TINGWU_AK_ID", ws_cfg.tingwu_access_key_id.trim())
+                        .env("CF_TINGWU_AK_SECRET", ws_cfg.tingwu_access_key_secret.trim())
+                        .env("CF_TINGWU_APP_KEY", ws_cfg.tingwu_app_key.trim());
+                }
+                live::Bridge::spawn(&mut cmd)
+            });
+            match spawned {
+                Ok((pipe, events, out)) => {
+                    bridge = Some(pipe);
+                    let reader_app = app.clone();
+                    let reader_session = session_id.clone();
+                    let reader_case_id = bound_case_id.clone();
+                    let reader_proc_id = bound_proceeding_id.clone();
+                    let reader_task_id = bound_task_id.clone();
+                    let reader_task = task.clone();
+                    let provider_label = if provider == "xfyun" { "讯飞 RTASR" } else { "阿里云通义听悟" };
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(out).lines().map_while(Result::ok) {
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
+                            let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                            if kind == "ready" {
+                                let _ = events.send(live::CloudEvent::Ready);
+                            } else if kind == "utterance" {
+                                let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                                let spk_id = v.get("speakerId").and_then(|x| x.as_str()).unwrap_or("cloud-1");
+                                if !txt.is_empty() {
+                                    let (cluster_id, speaker_label, speaker_role) =
+                                        resolve_cloud_speaker_label(&reader_session, spk_id);
                                     let _ = reader_app.emit(
-                                        "clearfolio://hearing-engine-fallback",
-                                        HearingEngineFallbackEvent {
-                                            reason: format!("{}实时连接已断开", provider_label),
-                                            active_engine: if has_local_fallback {
-                                                "local".to_string()
-                                            } else {
-                                                "none".to_string()
-                                            },
+                                        "clearfolio://hearing-utterance",
+                                        HearingUtteranceResult {
+                                            skipped: false,
+                                            text: txt,
+                                            cluster_id,
+                                            speaker_label,
+                                            speaker_role,
+                                            match_reason: format!("云端实时流式（{}）", provider_label),
+                                            time: Local::now().format("%H:%M:%S").to_string(),
+                                            relabel_cluster: None,
+                                            case_id: reader_case_id.clone(),
+                                            proceeding_id: reader_proc_id.clone(),
+                                            session_id: Some(reader_session.clone()),
+                                            task_id: Some(reader_task_id.clone()),
                                         },
                                     );
                                 }
-                            });
+                            } else if kind == "warning" {
+                                // Cleanup runs after the streaming pipe may already be gone.
+                                reader_task.report(&reader_app, "warning", "未确认听悟任务已结束，请到控制台核对任务状态。");
+                            } else if kind == "error" {
+                                let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("云端连接中断");
+                                let _ = events.send(live::CloudEvent::Failed(format!("{provider_label}异常（{msg}）")));
+                                // Drain subsequent cleanup warnings even after falling back.
+                            }
                         }
-                    }
-                    Err(e) => {
-                        let _ = app.emit(
-                            "clearfolio://hearing-engine-fallback",
-                            HearingEngineFallbackEvent {
-                                reason: format!("启动云端转写桥接失败：{e}"),
-                                active_engine: if local_model_opt.is_some() {
-                                    "local".to_string()
-                                } else {
-                                    "none".to_string()
-                                },
-                            },
-                        );
-                    }
+                        let _ = events.send(live::CloudEvent::Failed(format!("{provider_label}连接已断开")));
+                    });
+                }
+                Err(e) => {
+                    task.offline.store(true, Ordering::SeqCst);
+                    task.report(&app, if task.has_local { "local" } else { "none" },
+                        format!("启动云端转写失败：{e}"));
                 }
             }
         }
@@ -2076,11 +2097,13 @@ pub async fn start_hearing_mic_native(
             if chunk_tx.try_send(samples).is_err() {
                 let _ = app.emit("clearfolio://hearing-engine-fallback",
                     HearingEngineFallbackEvent {
+                        task_id: bound_task_id.clone(),
                         reason: "本机转写积压或引擎已退出，该段音频未转写，请核对笔录".into(),
                         active_engine: "overloaded".into(),
                     });
             }
         };
+        let worker_task = task.clone();
         let worker_app = app.clone();
         let worker_case_id = bound_case_id.clone();
         let worker_proc_id = bound_proceeding_id.clone();
@@ -2094,17 +2117,18 @@ pub async fn start_hearing_mic_native(
         let is_arbitration = worker_case_name.contains("仲裁");
 
         let worker_handle = std::thread::spawn(move || {
+            let _lease = model_reader;
             let mut prev_role = String::new();
             let mut prev_text = String::new();
             while let Ok(samples) = chunk_rx.recv() {
                 let Some(ref worker_model_path) = worker_model_opt else {
                     continue;
                 };
-                if rms_energy(&samples) < 0.004 {
-                    continue;
-                }
+                let Some(input) = live_recognizer_input(&samples) else { continue; };
                 let wav_path = tmp_dir.join(format!("live_{}.wav", Uuid::new_v4()));
-                if write_pcm16_wav(&samples, 16000, &wav_path).is_err() {
+                if write_pcm16_wav(&input, 16000, &wav_path).is_err() {
+                    let _ = fs::remove_file(&wav_path);
+                    worker_task.report(&worker_app, "warning", "临时音频写入失败，该段未转写。请检查磁盘空间并核对笔录。");
                     continue;
                 }
                 let dyn_prompt = build_legal_whisper_prompt(
@@ -2121,6 +2145,9 @@ pub async fn start_hearing_mic_native(
                 );
                 let _ = fs::remove_file(&wav_path);
 
+                if txt_res.is_err() {
+                    worker_task.report(&worker_app, "warning", "本机识别引擎执行失败，该段未转写。请检查模型并核对笔录。");
+                }
                 if let Ok(txt) = txt_res {
                     if !txt.trim().is_empty() {
                         let (emb, _) = extract_best_speaker_embedding(&worker_app, &samples, 16000);
@@ -2190,6 +2217,35 @@ pub async fn start_hearing_mic_native(
             ticks += 1;
             seg_ticks += 1;
 
+            if stop_flag.load(Ordering::SeqCst) { break; }
+            let mut failure = None;
+            if let Some(pipe) = bridge.as_mut() {
+                while let Ok(event) = pipe.events.try_recv() {
+                    match event {
+                        live::CloudEvent::Ready => {
+                            pipe.ready = true;
+                            if !task.wants_local() {
+                                task.report(&app, cloud_provider.unwrap_or("local"), "");
+                            }
+                        }
+                        live::CloudEvent::Failed(reason) => { failure = Some(reason); break; }
+                    }
+                }
+                if !pipe.ready && pipe.since.elapsed().as_secs() >= 12 {
+                    failure = Some("等待云端识别就绪超时".into());
+                }
+            }
+            if failure.is_some() || task.wants_local() {
+                bridge.take();
+                task.offline.store(true, Ordering::SeqCst);
+                if !task.switched.swap(true, Ordering::SeqCst) {
+                    task.report(&app, if task.has_local { "local" } else { "none" },
+                        failure.unwrap_or_else(|| "已停止向云端发送新音频".into()));
+                    seg_ticks = 0;
+                }
+                if !task.has_local { break; }
+            }
+
             // Detect Bluetooth/external microphone hot-plug or CoreAudio stream error & hot-switch seamlessly (#REQ-014)
             // Measure incoming callbacks independently of the cloud/local drain cadence.
             zero_sample_ticks = update_idle_ticks(zero_sample_ticks, &arrived);
@@ -2217,13 +2273,12 @@ pub async fn start_hearing_mic_native(
                             .unwrap_or_default();
                         if !old_drained.is_empty() {
                             let samples = resample_to_16k(&old_drained, sr);
-                            if cloud_active.load(Ordering::SeqCst) {
-                                let pcm_bytes = samples_f32_to_pcm16_le(&samples);
-                                if let Some(ref mut stdin) = cloud_stdin {
-                                    let _ = stdin.write_all(&pcm_bytes);
-                                    let _ = stdin.flush();
-                                }
-                            } else if samples.len() >= 8000 && rms_energy(&samples) >= 0.004 {
+                            let sent = bridge.as_mut().is_some_and(|pipe| {
+                                pipe.send(&task, &samples_f32_to_pcm16_le(&samples)).is_ok()
+                            });
+                            if !sent && !task.has_local {
+                                task.report(&app, "warning", "设备切换时有音频未转写，请核对笔录。");
+                            } else if !sent && !samples.is_empty() && rms_energy(&samples) >= 0.004 {
                                 enqueue(samples);
                             }
                         }
@@ -2279,20 +2334,21 @@ pub async fn start_hearing_mic_native(
                 },
             );
 
-            if cloud_active.load(Ordering::SeqCst) {
-                // Cloud real-time streaming path: stream every 150ms immediately for low latency
-                let drained = {
-                    let mut b = buf.lock().unwrap_or_else(|err| err.into_inner());
-                    std::mem::take(&mut *b)
-                };
+            if let Some(pipe) = bridge.as_mut() {
+                if !pipe.ready { continue; }
+                let drained = std::mem::take(&mut *buf.lock().unwrap_or_else(|err| err.into_inner()));
                 if !drained.is_empty() {
                     let samples = resample_to_16k(&drained, sr);
-                    let pcm_bytes = samples_f32_to_pcm16_le(&samples);
-                    if let Some(ref mut stdin) = cloud_stdin {
-                        if stdin.write_all(&pcm_bytes).is_err() || stdin.flush().is_err() {
-                            cloud_active.store(false, Ordering::SeqCst);
-                            cloud_stdin = None;
-                        }
+                    if let Err(reason) = pipe.send(&task, &samples_f32_to_pcm16_le(&samples)) {
+                        bridge.take();
+                        task.offline.store(true, Ordering::SeqCst);
+                        task.switched.store(true, Ordering::SeqCst);
+                        task.report(&app, if task.has_local { "local" } else { "none" }, reason);
+                        if !task.has_local { break; }
+                        // Return unconfirmed PCM to the local segment at its original rate.
+                        let mut b = buf.lock().unwrap_or_else(|err| err.into_inner());
+                        b.splice(0..0, drained);
+                        seg_ticks = 0;
                     }
                 }
                 continue;
@@ -2316,7 +2372,7 @@ pub async fn start_hearing_mic_native(
                     let mut b = buf.lock().unwrap_or_else(|err| err.into_inner());
                     std::mem::take(&mut *b)
                 };
-                if drained.len() >= (sr as usize) / 2 {
+                if !drained.is_empty() {
                     let samples = resample_to_16k(&drained, sr);
                     if rms_energy(&samples) >= 0.004 {
                         enqueue(samples);
@@ -2328,28 +2384,23 @@ pub async fn start_hearing_mic_native(
         // Flush remaining spoken tail on stop, then close cloud & local workers cleanly
         drop(stream);
         drop(device_guard);
-        drop(cloud_stdin);
-        if let Some(mut ch) = cloud_child {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while matches!(ch.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if !matches!(ch.try_wait(), Ok(Some(_))) {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
-        }
-        if !cloud_active.load(Ordering::SeqCst) {
-            let drained = buf.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
-            if drained.len() >= (sr as usize) / 2 {
-                let samples = resample_to_16k(&drained, sr);
-                if rms_energy(&samples) >= 0.004 {
-                    enqueue(samples);
-                }
+        let drained = buf.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
+        if !drained.is_empty() {
+            let samples = resample_to_16k(&drained, sr);
+            let sent = bridge.as_mut().is_some_and(|pipe| {
+                pipe.send(&task, &samples_f32_to_pcm16_le(&samples)).is_ok()
+            });
+            if !sent && !samples.is_empty() && rms_energy(&samples) >= 0.004 {
+                if task.has_local { enqueue(samples); }
+                else { task.report(&app, "warning", "结束时有音频未送达云端，请核对末段笔录。"); }
             }
         }
+        drop(bridge);
+        drop(device_lease);
         drop(chunk_tx);
-        let _ = worker_handle.join();
+        if worker_handle.join().is_err() {
+            task.report(&app, "warning", "本机识别线程意外结束，请核对末段笔录。");
+        }
     });
 
     init_rx
@@ -2364,6 +2415,16 @@ pub async fn start_hearing_mic_native(
 fn invalid_pcm_header_is_rejected_before_resampling() {
     let mut wav = *b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\0\0\0";
     assert!(parse_wav_pcm16(&wav).is_ok());
+    for (offset, value) in [(20, 3), (34, 8), (40, 2)] {
+        let mut invalid = wav;
+        invalid[offset] = value;
+        assert!(parse_wav_pcm16(&invalid).is_err());
+    }
+    let mut incomplete = wav.to_vec();
+    incomplete[4] += 1;
+    incomplete[40] = 1;
+    incomplete.push(0);
+    assert!(parse_wav_pcm16(&incomplete).is_err());
     wav[24..28].fill(0);
     assert!(parse_wav_pcm16(&wav).is_err());
 }

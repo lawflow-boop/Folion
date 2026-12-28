@@ -1602,6 +1602,14 @@ export const backend = {
     return '已在演示模式模拟录入我方声纹';
   },
 
+  async prepareHearingMic(): Promise<void> {
+    if (isTauri()) return invokeTauri<void>('prepare_hearing_mic');
+  },
+
+  async switchHearingToLocal(taskId: string): Promise<void> {
+    if (isTauri()) return invokeTauri<void>('switch_hearing_to_local', {taskId});
+  },
+
   async startHearingMicNative(
     sessionId: string,
     opposingParty: string,
@@ -1610,10 +1618,12 @@ export const backend = {
     caseId?: string,
     proceedingId?: string,
     taskId?: string,
-    ourRole?: string
+    ourRole?: string,
+    expectedEngine?: string
   ): Promise<void> {
     if (isTauri()) {
       return invokeTauri<void>('start_hearing_mic_native', {
+        expectedEngine,
         ourRole,
         sessionId,
         opposingParty,
@@ -1626,9 +1636,9 @@ export const backend = {
     }
   },
 
-  async stopHearingMicNative(): Promise<void> {
+  async stopHearingMicNative(taskId: string): Promise<void> {
     if (isTauri()) {
-      return invokeTauri<void>('stop_hearing_mic_native');
+      return invokeTauri<void>('stop_hearing_mic_native', {taskId});
     }
   },
 

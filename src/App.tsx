@@ -73,7 +73,14 @@ import {
 } from './components/Modals';
 
 export default function App() {
-  const [config, setConfig] = useState<WorkspaceConfig>(DEFAULT_WORKSPACE_CONFIG);
+  const [config, publishConfig] = useState<WorkspaceConfig>(DEFAULT_WORKSPACE_CONFIG);
+  const committedConfig = useRef(config);
+  const setConfig = useCallback((saved: WorkspaceConfig) => {
+    committedConfig.current = saved;
+    publishConfig(saved);
+  }, []);
+  const localSwitch = useRef<(() => Promise<void>) | null>(null);
+  const [liveStatus, setLiveStatus] = useState('');
   const [cases, setCases] = useState<CaseSummary[]>([]);
   const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
   const [tree, setTree] = useState<{ caseId: string | null; nodes: TreeNode[] }>({ caseId: null, nodes: [] });
@@ -1230,14 +1237,15 @@ export default function App() {
   };
 
   const completeOnboarding = async () => {
-    if (config.rootDir || config.onboardingComplete) return;
-    const saved = await backend.saveConfig({ ...config, initialized: true, onboardingComplete: true });
+    const current = committedConfig.current;
+    if (current.rootDir || current.onboardingComplete) return;
+    const saved = await backend.saveConfig({ ...current, initialized: true, onboardingComplete: true });
     setConfig(saved);
   };
 
   const openLocalCase = async (folder: string, sources: string[] = []) => {
     if (!(await closeSettings())) throw new Error('请先保存设置，再打开案件');
-    const linked = await backend.linkCaseFolder(config.rootDir, folder, sources);
+    const linked = await backend.linkCaseFolder(committedConfig.current.rootDir, folder, sources);
     setCases(prev => [linked, ...prev.filter(c => c.id !== linked.id && c.path !== linked.path)]);
     setActiveCaseId(linked.id);
     setMode('reading');
@@ -1486,6 +1494,8 @@ export default function App() {
           }
         >
         <SettingsView
+          liveStatus={liveStatus}
+          onSwitchLocal={() => localSwitch.current?.()}
           flushRef={flushSettings}
           config={config}
           initialTab={settingsTab}
@@ -2462,6 +2472,8 @@ export default function App() {
           onRefreshFiles={() => void refreshActiveCaseTree(true)}
           reviewTarget={hearingTarget}
           onReviewHandled={() => setHearingTarget(null)}
+          localSwitchRef={localSwitch}
+          onLiveStatus={setLiveStatus}
           onRecordingChange={setHearingRecording}
           onOpenHearingSettings={() => openSettings('hearing')}
           onToast={showToast}

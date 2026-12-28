@@ -1,3 +1,4 @@
+import { useScopedState } from '../hooks/useScopedState';
 import { copyText } from '../lib/clipboard';
 import {
   createDefaultSession, loadCaseSessions, mapLegacyRole, editSessionView, writeSessionView, withHearingLock,
@@ -66,6 +67,8 @@ interface HearingCockpitProps {
   onRefreshFiles?: () => void;
   reviewTarget?: {caseId: string; proceedingId: string; sessionId: string} | null;
   onReviewHandled?: () => void;
+  localSwitchRef?: React.Ref<() => Promise<void>>;
+  onLiveStatus?: (label: string) => void;
   onRecordingChange?: (recording: boolean) => void;
   onOpenHearingSettings?: () => void;
   onToast: (msg: string) => void;
@@ -116,17 +119,17 @@ function speakerBorderColor(u: Utterance): string {
   return SPEAKER_PALETTE[Math.abs(h) % SPEAKER_PALETTE.length];
 }
 
-function mergeOrAppendUtterance(prev: Utterance[], incoming: Utterance): Utterance[] {
+function mergeOrAppendUtterance(prev: Utterance[], incoming: Utterance, editing: string | null): Utterance[] {
   if (prev.length === 0) return [incoming];
   const last = prev[prev.length - 1];
   const sameSpeaker =
     (incoming.clusterId && last.clusterId && incoming.clusterId === last.clusterId) ||
     (!incoming.clusterId && !last.clusterId && incoming.speaker === last.speaker);
   const recent =
-    !last.updatedAtMs ||
-    !incoming.updatedAtMs ||
-    incoming.updatedAtMs - last.updatedAtMs <= 30_000;
-  if (sameSpeaker && recent) {
+    last.updatedAtMs != null && incoming.updatedAtMs != null &&
+    incoming.updatedAtMs >= last.updatedAtMs && incoming.updatedAtMs - last.updatedAtMs <= 30_000;
+  // Keep text arriving during correction separate from the editable snapshot.
+  if (sameSpeaker && recent && last.id !== editing) {
     const lastTrim = last.text.trimEnd();
     const needsPunct =
       lastTrim.length > 0 && !/[。！？!?，,；;：:]$/.test(lastTrim);
@@ -249,6 +252,8 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   reviewTarget,
   onReviewHandled,
   onRecordingChange,
+  localSwitchRef,
+  onLiveStatus,
   onOpenHearingSettings,
   onToast,
 }) => {
@@ -306,7 +311,6 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   };
   const [suggestions, setSuggestions] = useHearingHistory<LiveSuggestion>('suggestions', caseId, proceedingId, onToast);
   const [chatTurns, setChatTurns] = useHearingHistory<HearingChatTurn>('chat', caseId, proceedingId, onToast);
-  const [chatDraft, setChatDraft] = useState('');
   const [chatSending, setChatSending] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
@@ -314,7 +318,6 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const [micLevel, setMicLevel] = useState(0);
   const [activeMicName, setActiveMicName] = useState<string>('');
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
-  const [asrStoppedNoFallback, setAsrStoppedNoFallback] = useState(false);
   const [transcribingCount, setTranscribingCount] = useState(0);
   const [importingAudio, setImportingAudio] = useState(false);
   const [pendingImport, setPendingImport] = useState<TranscriptUpdate | null>(null);
@@ -335,8 +338,10 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameSessionDraft, setRenameSessionDraft] = useState('');
 
-  const [newSpeaker, setNewSpeaker] = useState('说话人 1');
-  const [newText, setNewText] = useState('');
+  const draftKey = JSON.stringify([caseId, proceedingId, activeSessionId]);
+  const [newSpeaker, setNewSpeaker] = useScopedState(draftKey, '说话人 1');
+  const [newText, setNewText] = useScopedState(draftKey, '');
+  const [chatDraft, setChatDraft] = useScopedState(draftKey, '');
 
   // Inline speaker cluster rename state
   const [editingUtteranceId, setEditingUtteranceId] = useState<string | null>(null);
@@ -344,6 +349,13 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const [editRole, setEditRole] = useState<SpeakerRole>('other');
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [editTextDraft, setEditTextDraft] = useState('');
+  const activeEdit = useRef<string | null>(null);
+  activeEdit.current = editingTextId;
+  React.useLayoutEffect(() => {
+    setEditingTextId(null);
+    setEditingUtteranceId(null);
+    setSidebarEditKey(null);
+  }, [draftKey]);
   const [sidebarEditKey, setSidebarEditKey] = useState<string | null>(null);
   const [sidebarEditLabel, setSidebarEditLabel] = useState('');
   const [sidebarEditRole, setSidebarEditRole] = useState<SpeakerRole>('other');
@@ -505,10 +517,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     const loaded = loadCaseSessions(caseId, proceedingId);
     setSessions(loaded);
     setActiveSessionId(loaded[0].id);
-    setChatDraft('');
     setChatSending(false);
-    setNewText('');
-    setNewSpeaker('说话人 1');
     setFileQuery('');
     setExpandedDirs({});
     setConfirmDeleteSessionId(null);
@@ -536,9 +545,11 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   React.useLayoutEffect(() => {
     streams.current.clear();
     setPreviews({});
+  }, [scope]);
+  React.useLayoutEffect(() => {
     lastRoleRef.current = '';
     lastTextRef.current = '';
-  }, [scope]);
+  }, [draftKey]);
   useEffect(() => {
     backend.getHearingEngineStatus().then(setEngineStatus).catch(() => {});
   }, [scope]);
@@ -600,6 +611,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               updatedAtMs: Date.now(),
             };
 
+            const editing = activeEdit.current;
             const applyToLines = (prev: Utterance[]) => {
               let next = prev;
               if (res.relabelCluster) {
@@ -610,7 +622,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                   u.clusterId === cid && u.matchReason !== '人工更正' ? { ...u, speaker: disp, role: mappedRole } : u
                 );
               }
-              return mergeOrAppendUtterance(next, newLine);
+              return mergeOrAppendUtterance(next, newLine, editing);
             };
 
             // Strict Case & Proceeding Isolation: if user switched to another case/proceeding,
@@ -625,12 +637,15 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               return;
             }
 
-            lastRoleRef.current = res.speakerRole;
-            lastTextRef.current = res.text;
+            if (owner && owner.taskId === res.taskId && targetSessionId === activeSessionIdRef.current) {
+              lastRoleRef.current = res.speakerRole;
+              lastTextRef.current = res.text;
+            }
             appendNative(applyToLines, targetSessionId);
             // Auto-trigger instant answer suggestion when Judge/Arbitrator asks our side!
             const mappedRole = mapLegacyRole(res.speakerRole);
             if (
+              targetSessionId === activeSessionIdRef.current && owner != null && owner.taskId === res.taskId &&
               autoSuggestRef.current &&
               judgeQuestion(mappedRole, res.speakerLabel, res.text)
             ) {
@@ -662,22 +677,27 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
           }
         });
         if (disposed) return unlistenDevice();
-        unlistenFallback = await listen<{ reason: string; activeEngine: string }>(
+        unlistenFallback = await listen<{ reason: string; activeEngine: string; taskId: string }>(
           'clearfolio://hearing-engine-fallback',
-          (ev) => {
-            if (ev.payload.activeEngine === 'overloaded') {
-              setFallbackNotice(ev.payload.reason);
-              onToast(ev.payload.reason);
+          ({payload: {reason, activeEngine, taskId}}) => {
+            if (activeEngine === 'warning' || activeEngine === 'overloaded') {
+              if (taskId === lastTask.current) reportError(reason);
+              else onToast('上一场录音存在未转写片段，请核对笔录');
               return;
             }
-            const isStopped = ev.payload.activeEngine === 'none';
-            setAsrStoppedNoFallback(isStopped);
-            const msg =
-              ev.payload.activeEngine === 'local'
-                ? `${ev.payload.reason}，已自动无缝降级为本机离线引擎继续录制`
-                : `${ev.payload.reason}（本机未下载离线兜底模型，转写已中断，请检查网络或下载离线模型）`;
-            setFallbackNotice(msg);
-            onToast(msg);
+            if (recordingOwnerRef.current?.taskId !== taskId) return;
+            if (activeEngine === 'tingwu' || activeEngine === 'xfyun') {
+              if (taskStatus.current !== 'local') setRuntime(activeEngine);
+            } else if (activeEngine === 'local') {
+              setRuntime('local');
+              autoSuggestRef.current = false;
+              setAutoSuggest(false);
+              reportError(reason + '。本场已切到本机，自动拟答已关闭，请核对切换前后的笔录。');
+            } else if (activeEngine === 'none') {
+              void stopCapture().then(stopped => {
+                if (stopped) reportError(reason + '。无本机模型可用，转写已停止，请核对末段。');
+              });
+            }
           }
         );
         if (disposed) return unlistenFallback();
@@ -701,8 +721,10 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         micRef.current.stop();
         micRef.current = null;
       }
-      if (isTauri()) {
-        backend.stopHearingMicNative().catch(() => {});
+      startEpoch.current++;
+      const owner = recordingOwnerRef.current;
+      if (isTauri() && owner) {
+        void backend.stopHearingMicNative(owner.taskId).catch(() => {});
       }
     };
   }, []);
@@ -745,8 +767,15 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   }, [qlFile, editingUtteranceId, renamingSessionId]);
 
   const handleCreateNewSession = async () => {
-    if (recordingHere) {
-      await handleToggleRecording();
+    if (pendingOwner.current || switching.current || changingRecording.current) {
+      onToast('采音状态正在变化，请稍后再新建场次');
+      return;
+    }
+    const origin = startEpoch.current;
+    if (recordingHere && !(await handleToggleRecording())) return;
+    if (origin !== startEpoch.current || latestOwner.current !== ownerKey) {
+      onToast('当前案件、场次或设置已变化，未新建庭审');
+      return;
     }
     const nextIdx = sessions.length + 1;
     const created = createDefaultSession(nextIdx);
@@ -757,12 +786,15 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   };
 
   const handleDeleteSession = async (sid: string) => {
+    if (pendingOwner.current || switching.current || changingRecording.current ||
+        (recording && sid === recordingOwnerRef.current?.sessionId &&
+         caseId === recordingOwnerRef.current.caseId && proceedingId === recordingOwnerRef.current.proceedingId)) {
+      onToast('采音任务尚未结束，请停止采音后再删除场次');
+      return;
+    }
     if (sid === importSession.current || sid === pendingImport?.sessionId) {
       onToast('请先完成该场次的转写保存');
       return;
-    }
-    if (recording && sid === recordingOwnerRef.current?.sessionId && caseId === recordingOwnerRef.current?.caseId) {
-      await handleToggleRecording();
     }
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== sid);
@@ -805,7 +837,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         text: trimmed,
         time: ts,
         updatedAtMs: Date.now(),
-      })
+      }, editingTextId)
     );
     lastRoleRef.current = inferredRole;
     lastTextRef.current = trimmed;
@@ -826,56 +858,139 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   };
 
   const changingRecording = useRef(false);
-  const handleToggleRecording = async () => {
-    if (changingRecording.current) return;
-    changingRecording.current = true;
-    try { await changeRecording(); } finally { changingRecording.current = false; }
+  const switching = useRef(false);
+  const pendingOwner = useRef<string | null>(null);
+  const [phase, setPhase] = useState<'idle' | 'authorizing' | 'starting' | 'switching' | 'stopping'>('idle');
+  const pending = phase === 'authorizing' || phase === 'starting';
+  const [liveEngine, setLiveEngine] = useState<'local' | 'connecting' | 'tingwu' | 'xfyun' | null>(null);
+  const taskStatus = useRef<'local' | 'connecting' | 'tingwu' | 'xfyun' | null>(null);
+  const setRuntime = (engine: typeof liveEngine) => {
+    taskStatus.current = engine;
+    setLiveEngine(engine);
+  };
+  const engineLabel = liveEngine === 'local' ? '本机离线识别'
+    : liveEngine === 'tingwu' ? '阿里云通义听悟'
+    : liveEngine === 'xfyun' ? '科大讯飞' : liveEngine === 'connecting' ? '正在连接云端' : '未启动';
+  const ownerKey = JSON.stringify([caseId, proceedingId, activeSession.id]);
+  const latestOwner = useRef(ownerKey);
+  latestOwner.current = ownerKey;
+  const lastTask = useRef<string | null>(null);
+  const startEpoch = useRef(0);
+  React.useLayoutEffect(() => {
+    startEpoch.current++;
+  }, [ownerKey, hearingAsrEngine, cloudAsrConfigured]);
+
+  const reportError = (message: string) => {
+    setFallbackNotice(message);
+    onToast(message);
+  };
+  const resetCapture = () => {
+    recordingOwnerRef.current = null;
+    setRuntime(null);
+    setRecording(false);
+    setMicLevel(0);
+    setActiveMicName('');
+  };
+  const stopCapture = async (): Promise<boolean> => {
+    const owner = recordingOwnerRef.current;
+    if (!owner) return !recording;
+    setPhase('stopping');
+    try {
+      if (isTauri()) await backend.stopHearingMicNative(owner.taskId);
+      else { micRef.current?.stop(); micRef.current = null; }
+      if (recordingOwnerRef.current === owner) resetCapture();
+      onToast('已停止采音，末段识别结果可能稍后写入');
+      return true;
+    } catch (err) {
+      reportError(`未确认采音已停止，请重试：${String(err)}`);
+      return false;
+    } finally { setPhase('idle'); }
   };
 
-  const changeRecording = async () => {
-    if (recording) {
-      if (isTauri()) {
-        await backend.stopHearingMicNative().catch(() => {});
-      } else if (micRef.current) {
-        micRef.current.stop();
-        micRef.current = null;
-      }
-      setRecording(false);
-      setMicLevel(0);
-      onToast('已停止本机实时转写');
+  const switchToLocal = async () => {
+    if (pendingOwner.current) {
+      startEpoch.current++;
+      onToast('已取消原引擎的启动请求，请在授权结束后重新开始');
       return;
     }
-
-    const st = await backend.getHearingEngineStatus().catch(() => engineStatus);
-    if (st) setEngineStatus(st);
-    setFallbackNotice(null);
-    const useCloud = hearingAsrEngine !== 'local' && cloudAsrConfigured;
-    if (!useCloud && !st?.activeModelId) {
-      onToast('请先在「设置 → 庭审与语音」一键下载中文离线语音模型，或配置云端转写接口');
-      onOpenHearingSettings?.();
-      return;
-    }
-
+    const owner = recordingOwnerRef.current;
+    if (!owner || !recording || taskStatus.current === 'local' || switching.current || changingRecording.current) return;
+    switching.current = true;
+    setPhase('switching');
+    autoSuggestRef.current = false;
+    setAutoSuggest(false);
     try {
-      const taskId = `htask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      recordingOwnerRef.current = {
-        caseId,
-        proceedingId,
-        sessionId: activeSession.id,
-        taskId,
-      };
+      if (!engineStatus?.activeModelId || engineStatus.asrBinaryReady === false) {
+        if (await stopCapture()) reportError(engineStatus?.asrBinaryReady === false
+          ? '本机语音引擎不可用，云端采音已停止。请检查应用安装。'
+          : '未安装本机语音模型，云端采音已停止。请下载模型后重试。');
+        return;
+      }
+      await backend.switchHearingToLocal(owner.taskId);
+      if (recordingOwnerRef.current !== owner) return;
+      setRuntime('local');
+      setFallbackNotice('本场已切到本机，自动拟答已关闭。请核对切换前后的笔录。');
+      onToast('本场已切至本机转写');
+    } catch (err) {
+      if (recordingOwnerRef.current === owner) reportError(`切换未确认，请重试或停止采音：${String(err)}`);
+    } finally {
+      switching.current = false;
+      setPhase('idle');
+    }
+  };
+  React.useImperativeHandle(localSwitchRef, () => switchToLocal);
+  useEffect(() => {
+    onLiveStatus?.(phase === 'authorizing' ? '等待麦克风授权' : phase === 'starting' ? '正在启动采音'
+      : phase === 'switching' ? '正在切到本机' : phase === 'stopping' ? '正在停止采音'
+      : recording ? engineLabel : '');
+  }, [phase, recording, engineLabel, onLiveStatus]);
+
+  const handleToggleRecording = async (): Promise<boolean> => {
+    if (changingRecording.current || switching.current) return false;
+    changingRecording.current = true;
+    try {
+      if (recording) return await stopCapture();
+      await startCapture();
+      return true;
+    } finally { changingRecording.current = false; }
+  };
+
+  const startCapture = async () => {
+    const epoch = startEpoch.current;
+    pendingOwner.current = ownerKey;
+    setPhase('authorizing');
+    setFallbackNotice(null);
+    const taskId = 'htask-' + crypto.randomUUID();
+    const useCloud = isTauri() && hearingAsrEngine !== 'local' && cloudAsrConfigured;
+    const stillCurrent = () => epoch === startEpoch.current && latestOwner.current === ownerKey &&
+      sessionsRef.current.some(s => s.id === activeSession.id);
+    try {
+      const st = await backend.getHearingEngineStatus();
+      if (!stillCurrent()) return;
+      setEngineStatus(st);
+      if (!useCloud && !st.activeModelId) {
+        onToast('请先下载本机语音模型或配置云端转写接口');
+        onOpenHearingSettings?.();
+        return;
+      }
+      if (isTauri()) await backend.prepareHearingMic();
+      if (!stillCurrent()) {
+        onToast('案件、场次或引擎已变化，未启动采音');
+        return;
+      }
+      setPhase('starting');
+      lastTask.current = taskId;
+      recordingOwnerRef.current = { caseId, proceedingId, sessionId: activeSession.id, taskId };
+      taskStatus.current = null;
       if (isTauri()) {
         await backend.startHearingMicNative(
-          activeSession.id,
-          opposingParty,
-          caseName,
-          ourParty,
-          caseId,
-          proceedingId,
-          taskId,
-          ourRole
+          activeSession.id, opposingParty, caseName, ourParty, caseId, proceedingId, taskId, ourRole,
+          useCloud ? hearingAsrEngine : 'local'
         );
       } else {
+        // A queued chunk keeps its own context even after switching cases.
+        let previousRole = lastRoleRef.current;
+        let previousText = lastTextRef.current;
         const ctrl = await startChunkedMicRecorder(
           4500,
           (wavBase64) => {
@@ -886,14 +1001,14 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                   const res = await backend.transcribeHearingChunk({
                     sessionId: activeSession.id,
                     wavBase64,
-                    prevSpeakerRole: lastRoleRef.current,
-                    prevText: lastTextRef.current,
+                    prevSpeakerRole: previousRole,
+                    prevText: previousText,
                     opposingParty,
                     ourRole,
                   });
                   if (!res.skipped && res.text.trim()) {
-                    lastRoleRef.current = res.speakerRole;
-                    lastTextRef.current = res.text;
+                    previousRole = res.speakerRole;
+                    previousText = res.text;
                     updateActiveSessionLines((prev) => {
                       let next = prev;
                       if (res.relabelCluster) {
@@ -932,22 +1047,20 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         );
         micRef.current = ctrl;
       }
-      setAsrStoppedNoFallback(false);
+      if (recordingOwnerRef.current?.taskId !== taskId) return;
+      if (!taskStatus.current) setRuntime(useCloud ? 'connecting' : 'local');
       setRecording(true);
-      const isCloudActive = hearingAsrEngine !== 'local' && cloudAsrConfigured;
-      const engineText = isCloudActive
-        ? hearingAsrEngine === 'xfyun'
-          ? '云端讯飞实时流式转写（音频将发送至讯飞服务器）'
-          : '云端阿里云通义听悟实时转写（音频将发送至阿里云）'
-        : '本机离线实时转写（音频不离本机）';
-      onToast(`已开启${engineText}`);
+      if (!stillCurrent()) {
+        await stopCapture();
+        return;
+      }
+      onToast(useCloud ? '采音已启动，正在核对云端连接' : '已开启本机离线转写');
     } catch (e) {
-      recordingOwnerRef.current = null;
-      setMicLevel(0);
-      setActiveMicName('');
-      const message = `无法开启麦克风：${String(e)}`;
-      setFallbackNotice(message);
-      onToast(message);
+      resetCapture();
+      reportError(`无法开启麦克风：${String(e)}`);
+    } finally {
+      pendingOwner.current = null;
+      setPhase('idle');
     }
   };
 
@@ -990,7 +1103,6 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     try {
       const st = await backend.getHearingEngineStatus().catch(() => engineStatus);
       if (st) setEngineStatus(st);
-      setFallbackNotice(null);
       // File import uses the local batch recognizer. Cloud configuration
       // only applies to the live microphone stream.
       if (!st?.activeModelId) {
@@ -1581,13 +1693,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               案件：{caseName}
               <br />
               时间：{activeSession.createdAt}　引擎：
-              {fallbackNotice
-                ? '已自动降级本机离线识别'
-                : hearingAsrEngine === 'tingwu' && cloudAsrConfigured
-                ? '云端流式（阿里云通义听悟 · 实时角色分离）'
-                : hearingAsrEngine === 'xfyun' && cloudAsrConfigured
-                ? '云端流式（科大讯飞 RTASR · 实时角色分离）'
-                : '本机离线识别'}
+              {recording ? engineLabel : pending ? '等待启动' : '未在转写'}
               （点击人名可全篇更正，悬停可删单条）
             </div>
 
@@ -1867,13 +1973,9 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               }}
             />
             <span className="whitespace-normal leading-4">
-              {recording
-                ? !recordingHere ? '其他场次正在转写 · ' : asrStoppedNoFallback
-                  ? '云端断开且无本地模型，转写已中断 · '
-                  : hearingAsrEngine !== 'local' && cloudAsrConfigured && !fallbackNotice
-                  ? `云端实时转写中（${hearingAsrEngine === 'xfyun' ? '讯飞' : '阿里云通义听悟'}） · `
-                  : '本机离线转写中 · '
-                : ''}
+              {phase === 'authorizing' ? '等待麦克风授权 · ' : phase === 'starting' ? '正在启动采音 · '
+                : phase === 'switching' ? '正在切到本机 · ' : phase === 'stopping' ? '正在确认停止 · '
+                : recording ? `${recordingHere ? '' : '其他场次 · '}${engineLabel}${liveEngine === 'connecting' ? '' : '转写中'} · ` : ''}
               本功能仅适用于模拟庭审，如需在正式庭审使用，请先获得相关授权。
             </span>
           </div>
@@ -1907,8 +2009,16 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               <Settings size={12} strokeWidth={1.5} />
               <span>{engineStatus?.voiceprintRegistered ? '声纹已录' : '语音设置'}</span>
             </button>
+            {recording && liveEngine !== 'local' && (
+              <button type="button" disabled={phase !== 'idle'} onClick={() => void switchToLocal()}
+                title="仅切换本场，停止向云端发送新音频并关闭自动拟答"
+                className="h-[26px] rounded-[7px] bg-[var(--bg-subtle)] px-2 text-[12px] font-medium hover:bg-[var(--bg-active)] disabled:opacity-50">
+                {engineStatus?.activeModelId && engineStatus.asrBinaryReady !== false ? '本场切到本机' : '停止云端采音'}
+              </button>
+            )}
             <button
               type="button"
+              disabled={phase !== 'idle'}
               onClick={handleToggleRecording}
               className={`flex h-[26px] shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium ${
                 recording
@@ -1924,7 +2034,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               ) : (
                 <>
                   <Mic size={12} strokeWidth={1.6} />
-                  <span>开启实时转写</span>
+                  <span>{pending ? '正在启动…' : '开启实时转写'}</span>
                 </>
               )}
             </button>

@@ -1,21 +1,25 @@
-# Folion（案界）v1.0.0-beta.2 · 庭审麦克风修复
+# Folion（案界）v1.0.0-beta.3 · 庭审转写与声纹保护
 
-本次更新修复了部分 Mac 上开启庭审辅助后，界面显示正在转写、麦克风却收不到声音的问题。建议使用实时转写或声纹录入的用户升级。
+## 庭审中切回本机
 
-## 主要变化
+提前在“设置 → 庭审与语音”下载中文离线模型。云端转写时，点击底栏的 **本场切到本机**，无需停止录音，笔录继续写入原场次。若要改变下次的默认引擎，请在语音设置中选择本机。新选的云端服务在下次录音时生效。
 
-- 补齐 macOS 应用签名中的音频输入授权项。实时转写和声纹录入会先检查麦克风权限。
-- 系统拒绝授权时显示处理提示，不会启动云端转写。收到首帧音频数据后才显示转写中。
-- 没有声音时音量条归零。设备启动后没有返回数据时，应用会提示检查输入设备。
+断网时，应用会尝试在本机接续转写，并关闭自动拟答。缺少可用的本机引擎或模型时，应用会停止采音并提示。已经发送的音频无法撤回，请核对切换前后尚未返回的发言。
 
-## 安装与首次使用
+## 其他修复
 
-1. 使用 Apple Silicon Mac，系统版本为 macOS 13 或更高。退出旧版 Folion Beta。
-2. 下载 `Folion_1.0.0-beta.2_aarch64.dmg` 和 `SHA256SUMS.txt`，在下载目录执行 `shasum -a 256 -c SHA256SUMS.txt` 校验。
-3. 打开磁盘映像，将 `Folion Beta.app` 拖到“应用程序”，替换旧公测版。应用仍使用临时签名，未经 Apple 公证，macOS 可能阻止启动。
-4. 首次使用麦克风时点击“允许”。如曾拒绝，请在“系统设置 → 隐私与安全性 → 麦克风”中允许 Folion Beta 并重新打开应用。
-5. 若音量条仍为零，请检查“系统设置 → 声音 → 输入”中的设备与电平，以及外接麦克风是否静音。
+- 保护授权和启动中的场次，修复草稿串场、修改笔录时丢失新发言及停止录音时漏掉短尾音的问题。
+- 修正云端连接状态和错误提示。“测试听悟项目”会创建并请求结束真实测试任务，不上传音频，可能产生费用。
+- 新录入的声纹由 macOS 钥匙串保存。旧版明文声纹不会自动迁移，请按提示重新录入。恢复旧备份时跳过声纹和临时录音。
+- 修复案件列表异常时的覆盖风险，首次添加案件文件夹时保留刚保存的设置。
+- 修正利息计算器的本金精度和年化折算，注明超出离线 LPR 表范围时沿用的利率。
 
-DMG SHA-256 为 `de7598966f71af171dbd3d10313f779ba15163764c971c6a17a7e938b0f02cfb`。
+## 安装与校验
 
-[使用说明](https://github.com/lawflow-boop/Folion/blob/v1.0.0-beta.2/README.md) · [隐私与安全](https://github.com/lawflow-boop/Folion/blob/v1.0.0-beta.2/SECURITY.md) · [问题反馈](https://github.com/lawflow-boop/Folion/issues)
+适用于 macOS 13 及以上的 Apple Silicon Mac。下载 `Folion_1.0.0-beta.3_aarch64.dmg` 和 `SHA256SUMS.txt`，在下载目录运行 `shasum -a 256 -c SHA256SUMS.txt`。确认结果为 `OK` 后退出旧公测版，打开磁盘映像，仅替换“应用程序”中的 `Folion Beta.app`。
+
+本版采用临时签名，未经 Apple 公证，macOS 可能阻止启动。首次使用麦克风时请按系统提示授权。
+
+DMG SHA-256 为 `07e5ed70e6c69c4761e70e0b8ea87209174cfca1c359e736d01a6d010128ed13`。
+
+[使用说明](https://github.com/lawflow-boop/Folion/blob/v1.0.0-beta.3/README.md) · [隐私与安全](https://github.com/lawflow-boop/Folion/blob/v1.0.0-beta.3/SECURITY.md) · [问题反馈](https://github.com/lawflow-boop/Folion/issues)

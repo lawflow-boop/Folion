@@ -9,7 +9,7 @@ Input (stream mode): raw 16kHz 16-bit mono little-endian PCM on stdin.
 Output: NDJSON lines on stdout:
   {"type":"ready","engine":"xfyun"|"tingwu"}
   {"type":"utterance","text":"...","speakerId":"...","engine":"..."}
-  {"type":"error","message":"..."}
+  {"type":"error"|"warning","message":"..."}
 """
 
 import base64
@@ -257,6 +257,11 @@ def parse_xfyun_result(data_str: str):
     return text, f"xf-rl-{speaker_rl}"
 
 
+def _xfyun_started(result):
+    return (isinstance(result, dict) and result.get("action") == "started"
+            and str(result.get("code", "0")) == "0")
+
+
 def test_xfyun():
     app_id = os.environ.get("CF_XFYUN_APP_ID", "").strip()
     api_key = os.environ.get("CF_XFYUN_API_KEY", "").strip()
@@ -273,10 +278,10 @@ def test_xfyun():
         if not first or not isinstance(first, str):
             return {"ok": False, "message": "讯飞服务器未返回握手确认", "latencyMs": ms}
         j = json.loads(first)
-        if j.get("action") == "started" or str(j.get("code")) == "0":
+        if _xfyun_started(j):
             return {
                 "ok": True,
-                "message": "讯飞 RTASR 实时转写与角色分离（roleType=2）连通正常",
+                "message": "讯飞已确认连接，未测试识别和角色分离效果",
                 "latencyMs": ms,
             }
         return {
@@ -304,7 +309,7 @@ def stream_xfyun():
         if not first or not isinstance(first, str):
             raise RuntimeError("讯飞服务未返回 started 响应")
         j = json.loads(first)
-        if j.get("action") == "error" or (j.get("code") not in (None, "0", 0)):
+        if not _xfyun_started(j):
             raise RuntimeError(f"讯飞鉴权或配额异常：{j.get('desc') or j.get('code')}")
         ws.streaming = True
         emit({"type": "ready", "engine": "xfyun"})
@@ -422,43 +427,65 @@ def tingwu_request(method: str, path: str, query_params: dict, body_obj, ak_id: 
             return e.code, {"Message": raw[:240]}
 
 
+def _tingwu_ready(status, result):
+    if not 200 <= status < 300 or not isinstance(result, dict):
+        return False
+    data = result.get("Data")
+    if not isinstance(data, dict) or str(result.get("Code", "0")) not in ("0", "Success"):
+        return False
+    url = data.get("MeetingJoinUrl")
+    if not isinstance(url, str) or not str(data.get("TaskId") or "").strip():
+        return False
+    try:
+        address = urllib.parse.urlsplit(url)
+        return address.scheme == "wss" and bool(address.hostname)
+    except ValueError:
+        return False
+
+
 def test_tingwu():
     ak_id = os.environ.get("CF_TINGWU_AK_ID", "").strip()
     ak_secret = os.environ.get("CF_TINGWU_AK_SECRET", "").strip()
     app_key = os.environ.get("CF_TINGWU_APP_KEY", "").strip()
     if not ak_id or not ak_secret or not app_key:
         return {"ok": False, "message": "请完整填写阿里云 AccessKey ID、AccessKey Secret 与通义听悟 AppKey", "latencyMs": 0}
-    t0 = time.time()
+    t0 = time.monotonic()
+    task_id = ""
+    ok = False
     try:
-        status, data = tingwu_request("GET", "/openapi/tingwu/v2/tasks/clearfolio-probe", {}, None, ak_id, ak_secret)
-        ms = int((time.time() - t0) * 1000)
-        code_str = str(data.get("Code", ""))
-        msg_str = str(data.get("Message", ""))
-        # 404 / TaskNotFound proves ACS3 signature & network succeeded with ZERO billing!
-        if status in (200, 404) or "NotFound" in code_str or "not exist" in msg_str.lower():
-            return {
-                "ok": True,
-                "message": "阿里云通义听悟 OpenAPI 鉴权与网络连通正常（零费用探测通过）",
-                "latencyMs": ms,
-            }
-        return {
-            "ok": False,
-            "message": f"阿里云通义听悟鉴权失败（HTTP {status}）：{code_str} {msg_str}".strip(),
-            "latencyMs": ms,
-        }
-    except Exception as e:
-        return {"ok": False, "message": f"连接阿里云通义听悟失败：{e}", "latencyMs": int((time.time() - t0) * 1000)}
+        status, result = tingwu_request("PUT", "/openapi/tingwu/v2/tasks", {"type": "realtime"},
+                                        _tingwu_body(app_key), ak_id, ak_secret)
+        data = result.get("Data") or {}
+        task_id = data.get("TaskId") if isinstance(data, dict) else None
+        code = result.get("Code")
+        if not _tingwu_ready(status, result):
+            message = f"听悟项目验证未通过（HTTP {status}，{str(code)[:80]}），请核对访问密钥、AppKey 和项目权限。"
+        else:
+            ok = True
+            message = "已验证听悟项目可创建并结束实时任务。本次未上传音频，未测试语音识别效果。"
+    except Exception:
+        message = "听悟项目请求异常，请检查网络并在控制台核对任务状态。"
+    finally:
+        if task_id:
+            try:
+                _stop_tingwu(task_id, ak_id, ak_secret)
+            except Exception:
+                ok = False
+                message = "未确认听悟测试任务已结束，请立即在控制台核对任务状态。"
+    return {"ok": ok, "message": message, "latencyMs": int((time.monotonic() - t0) * 1000)}
 
 
-def stream_tingwu():
-    ak_id = os.environ.get("CF_TINGWU_AK_ID", "").strip()
-    ak_secret = os.environ.get("CF_TINGWU_AK_SECRET", "").strip()
-    app_key = os.environ.get("CF_TINGWU_APP_KEY", "").strip()
-    if not ak_id or not ak_secret or not app_key:
-        emit({"type": "error", "message": "未配置阿里云通义听悟凭据"})
-        sys.exit(2)
+def _stop_tingwu(task_id, ak_id, ak_secret):
+    status, result = tingwu_request(
+        "PUT", "/openapi/tingwu/v2/tasks", {"type": "realtime", "operation": "stop"},
+        {"Input": {"TaskId": task_id}}, ak_id, ak_secret,
+    )
+    if not (200 <= status < 300 and result.get("Code") in ("0", 0, "Success")):
+        raise RuntimeError("结束请求未获确认")
 
-    body = {
+
+def _tingwu_body(app_key):
+    return {
         "AppKey": app_key,
         "Input": {
             "Format": "pcm",
@@ -472,17 +499,28 @@ def stream_tingwu():
             }
         },
     }
+
+
+def stream_tingwu():
+    ak_id = os.environ.get("CF_TINGWU_AK_ID", "").strip()
+    ak_secret = os.environ.get("CF_TINGWU_AK_SECRET", "").strip()
+    app_key = os.environ.get("CF_TINGWU_APP_KEY", "").strip()
+    if not ak_id or not ak_secret or not app_key:
+        emit({"type": "error", "message": "未配置阿里云通义听悟凭据"})
+        sys.exit(2)
+
+    body = _tingwu_body(app_key)
     status, data = tingwu_request("PUT", "/openapi/tingwu/v2/tasks", {"type": "realtime"}, body, ak_id, ak_secret)
-    if status >= 400 or not isinstance(data.get("Data"), dict):
-        emit({"type": "error", "message": f"创建通义听悟实时任务失败：{data.get('Code')} {data.get('Message')}"})
+    if not isinstance(data, dict) or not isinstance(data.get("Data"), dict):
+        emit({"type": "error", "message": f"创建通义听悟实时任务失败（HTTP {status}），请核对项目权限"})
         sys.exit(1)
 
     task_id = data["Data"].get("TaskId", "")
     join_url = data["Data"].get("MeetingJoinUrl", "")
     ws = None
     try:
-        if not join_url or not task_id:
-            raise RuntimeError("通义听悟未返回任务编号或推流地址")
+        if not _tingwu_ready(status, data):
+            raise RuntimeError("听悟未确认创建任务或未返回有效的推流地址")
         ws = SimpleWssClient(join_url, timeout=10.0)
         ws.connect()
         _push_tingwu(ws)
@@ -494,14 +532,9 @@ def stream_tingwu():
             ws.close()
         if task_id:
             try:
-                status, result = tingwu_request(
-                    "PUT", "/openapi/tingwu/v2/tasks", {"type": "realtime", "operation": "stop"},
-                    {"Input": {"TaskId": task_id}}, ak_id, ak_secret,
-                )
-                if status >= 400 or result.get("Code") not in (None, "0", 0, "Success"):
-                    raise RuntimeError("结束请求未获确认")
+                _stop_tingwu(task_id, ak_id, ak_secret)
             except Exception:
-                emit({"type": "error", "message": "结束听悟任务失败，请在控制台核对任务状态"})
+                emit({"type": "warning", "message": "结束听悟任务失败，请在控制台核对任务状态"})
 
 
 def _closed_at_stop(error):

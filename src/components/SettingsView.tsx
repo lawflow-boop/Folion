@@ -58,6 +58,8 @@ import { CaseIdentityAuditSection } from './CaseIdentityAuditSection';
 export type SettingsTabKey = 'general' | 'ai' | 'extensions' | 'hearing' | 'knowledge' | 'render';
 
 interface SettingsViewProps {
+  liveStatus?: string;
+  onSwitchLocal?: () => Promise<void> | undefined;
   config: WorkspaceConfig;
   initialTab?: SettingsTabKey;
   activeCase: CaseSummary | null;
@@ -78,6 +80,8 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   config,
   initialTab = 'ai',
+  liveStatus,
+  onSwitchLocal,
   activeCase,
   knowledgeSummary,
   ocrRunning,
@@ -185,6 +189,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [enrollProgressSec, setEnrollProgressSec] = useState(0);
   const [enrollLevel, setEnrollLevel] = useState(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+
+  const cloudTestEpoch = React.useRef(0);
+  React.useLayoutEffect(() => {
+    cloudTestEpoch.current++;
+    setCloudAsrTestRes(null);
+  }, [draft.hearingAsrEngine, draft.tingwuAccessKeyId, draft.tingwuAccessKeySecret, draft.tingwuAppKey, draft.xfyunAppId, draft.xfyunApiKey]);
 
   const refreshHearingStatus = () => {
     backend
@@ -2226,7 +2236,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       庭审实时转写与说话人区分引擎
                     </div>
                     <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-                      默认使用本机离线引擎；如追求多人远场音色区分与低延迟，可自备第三方云端 API。法庭断网时将自动无缝降级回本机离线引擎兜底。
+                      默认使用本机识别。云端断线时，有可用模型会切回本机；否则停止采音并提示。
+                      {liveStatus && <strong className="mt-1 block">当前任务：{liveStatus}。选择本机立即生效，选择云端在下次启动时生效。没有本机模型时，切回本机会停止采音。</strong>}
                     </p>
                   </div>
 
@@ -2241,7 +2252,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {
                           id: 'tingwu',
                           title: '阿里云 · 通义听悟',
-                          desc: '钉钉闪记同源 · ~0.6元/小时 · 多人分离极稳',
+                          desc: '云端实时识别 · 费用以服务商为准',
                         },
                         {
                           id: 'xfyun',
@@ -2256,6 +2267,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           key={opt.id}
                           type="button"
                           onClick={() => {
+                            if (opt.id === 'local') void onSwitchLocal?.();
                             setDraft((prev) => ({ ...prev, hearingAsrEngine: opt.id }));
                             setCloudAsrTestRes(null);
                           }}
@@ -2359,12 +2371,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                       <div className="flex items-center justify-between gap-2 pt-1">
                         <span className="text-[11.5px] text-[var(--text-tertiary)]">
-                          修改后自动保存，建议先测试鉴权与网络连通性
+                          {draft.hearingAsrEngine === 'tingwu' ? '测试会使用 AppKey 创建并结束一次实时任务，不上传音频，可能产生费用。' : '修改后自动保存，建议先测试鉴权与网络连通性'}
                         </span>
                         <button
                           type="button"
                           disabled={testingCloudAsr}
                           onClick={async () => {
+                            const epoch = ++cloudTestEpoch.current;
                             setTestingCloudAsr(true);
                             setCloudAsrTestRes(null);
                             try {
@@ -2376,9 +2389,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 tingwuAccessKeySecret: draft.tingwuAccessKeySecret || '',
                                 tingwuAppKey: draft.tingwuAppKey || '',
                               });
-                              setCloudAsrTestRes(res);
+                              if (epoch === cloudTestEpoch.current) setCloudAsrTestRes(res);
                             } catch (e) {
-                              setCloudAsrTestRes({
+                              if (epoch === cloudTestEpoch.current) setCloudAsrTestRes({
                                 ok: false,
                                 message: String(e),
                                 latencyMs: 0,
@@ -2390,7 +2403,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className="flex h-7 items-center gap-1.5 rounded-[7px] border border-[var(--hairline-strong)] bg-[var(--bg-paper)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                         >
                           {testingCloudAsr && <Loader2 size={12} className="animate-spin" />}
-                          <span>{testingCloudAsr ? '测试中…' : '测试云端连通性'}</span>
+                          <span>{testingCloudAsr ? '测试中…' : draft.hearingAsrEngine === 'tingwu' ? '测试听悟项目' : '测试云端连通性'}</span>
                         </button>
                       </div>
 
@@ -2564,10 +2577,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        我方律师声纹录入（可选 · 仅存本机加密库）
+                        我方律师声纹录入（可选）
                       </div>
                       <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                        录制 6 秒您的正常庭审语速后，模拟庭审时系统会自动把您的发言标记为「我方」，法官由开庭语义自动锁定，其他参与人仅在当场临时聚类，绝不跨案保存他人声纹。
+                        按正常语速朗读 6 秒，帮助本机识别我方发言。新声纹由此 Mac 的钥匙串保存，不随备份转移。
+                        {hearingStatus?.voiceprintLegacy && <strong className="block text-[var(--warning)]">当前为旧版未加密声纹。重新录入成功后，原记录将替换为钥匙串引用。</strong>}
+                        {hearingStatus?.voiceprintError && <strong className="block text-[var(--warning)]">{hearingStatus.voiceprintError}</strong>}
                       </p>
                     </div>
                     <span
@@ -2596,7 +2611,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={enrollingVoice}
+                      disabled={enrollingVoice || !!liveStatus}
                       onClick={async () => {
                         setVoiceError(null);
                         setEnrollingVoice(true);
@@ -2642,13 +2657,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </span>
                     </button>
 
-                    {hearingStatus?.voiceprintRegistered && !enrollingVoice && (
+                    {(hearingStatus?.voiceprintRegistered || hearingStatus?.voiceprintError) && !enrollingVoice && !liveStatus && (
                       <button
                         type="button"
                         onClick={async () => {
-                          await backend.deleteMyVoiceprint();
-                          onNotify('已删除本机我方声纹');
-                          refreshHearingStatus();
+                          try {
+                            await backend.deleteMyVoiceprint();
+                            setVoiceError(null);
+                            onNotify('已删除本机我方声纹');
+                            refreshHearingStatus();
+                          } catch (err) { onNotify(String(err)); }
                         }}
                         className="flex items-center gap-1 rounded-[7px] border border-[var(--hairline-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:text-[var(--danger)]"
                       >

@@ -84,7 +84,7 @@ export const AppTitleBar: React.FC<AppTitleBarProps> = ({
       >
         <div
           data-tauri-drag-region
-          title="Folion（案界） · 1.0.0-beta.2"
+          title="Folion（案界） · 1.0.0-beta.3"
           className="mr-0.5 flex shrink-0 items-center gap-1.5 select-none"
         >
           <img

@@ -1077,12 +1077,8 @@ fn hidden_cases_path() -> Result<PathBuf, String> {
     Ok(app_support_dir()?.join("hidden_cases.json"))
 }
 
-fn load_hidden_cases() -> Vec<String> {
-    hidden_cases_path()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-        .unwrap_or_default()
+fn load_hidden_cases() -> Result<Vec<String>, String> {
+    identity_audit::read_map(&app_support_dir()?, "hidden_cases.json")
 }
 
 fn save_hidden_cases(list: &[String]) -> Result<(), String> {
@@ -1092,8 +1088,12 @@ fn save_hidden_cases(list: &[String]) -> Result<(), String> {
 }
 
 fn unhide_case(dir: &Path) -> Result<(), String> {
+    let _lock = identity_audit::lock_registry(&app_support_dir()?)?;
+    unhide_locked(dir, load_hidden_cases()?)
+}
+
+fn unhide_locked(dir: &Path, mut hidden: Vec<String>) -> Result<(), String> {
     let canonical = dir.canonicalize().map_err(|e| e.to_string())?;
-    let mut hidden = load_hidden_cases();
     let count = hidden.len();
     hidden.retain(|entry| {
         let path = expand_tilde(entry);
@@ -1107,12 +1107,8 @@ fn linked_cases_path() -> Result<PathBuf, String> {
     Ok(app_support_dir()?.join("linked_cases.json"))
 }
 
-pub(crate) fn load_linked_cases() -> Vec<String> {
-    linked_cases_path()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-        .unwrap_or_default()
+pub(crate) fn load_linked_cases() -> Result<Vec<String>, String> {
+    identity_audit::read_map(&app_support_dir()?, "linked_cases.json")
 }
 
 pub(crate) fn save_linked_cases(list: &[String]) -> Result<(), String> {
@@ -1211,8 +1207,10 @@ fn enumerate_with(
     describe: impl Fn(&Path) -> Result<CaseSummary, String>,
 ) -> Result<CaseListing, String> {
     let mut skipped = 0;
-    let hidden = load_hidden_cases();
-    let linked = load_linked_cases();
+    let (hidden, linked) = {
+        let _lock = identity_audit::lock_registry(&app_support_dir()?)?;
+        (load_hidden_cases()?, load_linked_cases()?)
+    };
     let mut out = Vec::new();
     let blocked = identity_audit::conflicted_inodes(&app_support_dir()?)?;
     let available = |p: &Path| blocked.is_empty()
@@ -1222,7 +1220,8 @@ fn enumerate_with(
     // 1. Linked in-place case folders (single source of truth — wherever they live on disk!)
     for raw in &linked {
         let p = expand_tilde(raw);
-        if !p.is_dir() {
+        if !p.is_dir() || p.is_symlink() {
+            skipped += 1;
             continue;
         }
         let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
@@ -1431,7 +1430,7 @@ async fn read_case_tree(case_path: String) -> Result<Vec<TreeNode>, String> {
 pub(crate) fn preview_path(file: &str) -> Result<PathBuf, String> {
     let target = expand_tilde(file).canonicalize().map_err(|e| e.to_string())?;
     let cfg = load_workspace_config_inner();
-    let roots = std::iter::once(cfg.root_dir).chain(load_linked_cases());
+    let roots = std::iter::once(cfg.root_dir).chain(load_linked_cases()?);
     if !target.is_file() || !roots.filter(|s| !s.trim().is_empty())
         .filter_map(|s| expand_tilde(&s).canonicalize().ok())
         .any(|root| root.parent().is_some() && target.starts_with(&root)) {
@@ -1591,7 +1590,12 @@ fn trash_case(root_dir: String, case_path: String, delete_local: bool) -> Result
     }
     let target_str = target.to_string_lossy().to_string();
     let raw_str = expand_tilde(&case_path).to_string_lossy().to_string();
-    let mut linked = load_linked_cases();
+    if delete_local && expand_tilde(&case_path).is_symlink() {
+        return Err("案件目录已变为链接，请刷新列表后核对".into());
+    }
+    let _lock = identity_audit::lock_registry(&app_support_dir()?)?;
+    let mut linked = load_linked_cases()?;
+    let mut hidden = load_hidden_cases()?;
     let is_linked = linked.iter().any(|l| {
         l == &target_str
             || l == &raw_str
@@ -1613,13 +1617,12 @@ fn trash_case(root_dir: String, case_path: String, delete_local: bool) -> Result
     if delete_local {
         let mode = move_to_user_trash_or_remove(&target)?;
         if is_linked { save_linked_cases(&linked)?; }
-        let mut hidden = load_hidden_cases();
+        let previous_len = hidden.len();
         hidden.retain(|h| h != &target_str && h != &case_path && h != &raw_str);
-        let _ = save_hidden_cases(&hidden);
+        if hidden.len() != previous_len { save_hidden_cases(&hidden)?; }
         Ok(mode)
     } else {
         if is_in_root {
-            let mut hidden = load_hidden_cases();
             if !hidden.contains(&raw_str) {
                 hidden.push(raw_str);
             }
@@ -2023,6 +2026,8 @@ pub fn run() {
             hearing::relabel_hearing_cluster,
             hearing::transcribe_imported_audio,
             hearing::record_my_voiceprint_native,
+            hearing::prepare_hearing_mic,
+            hearing::switch_hearing_to_local,
             hearing::start_hearing_mic_native,
             hearing::stop_hearing_mic_native,
             hearing::test_cloud_asr_connection,

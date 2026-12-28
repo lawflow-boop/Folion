@@ -209,7 +209,7 @@ pub(crate) fn lock_registry(base: &Path) -> Result<fs::File, String> {
 
 // A missing registry is normal on first launch. Never replace unreadable
 // or malformed existing bindings with an empty map.
-fn read_map<T: serde::de::DeserializeOwned + Default>(base: &Path, name: &str) -> Result<T, String> {
+pub(crate) fn read_map<T: serde::de::DeserializeOwned + Default>(base: &Path, name: &str) -> Result<T, String> {
     match fs::read(base.join(name)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("解析 {name} 失败：{e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -979,7 +979,7 @@ pub(crate) fn inspect_case_identity_audit(
     root_dir: String,
 ) -> Result<CaseIdentityAuditReport, String> {
     let base = app_support_dir()?;
-    let linked = load_linked_cases();
+    let linked = load_linked_cases()?;
     inspect_case_identity_audit_in(&base, &root_dir, &linked)
 }
 
