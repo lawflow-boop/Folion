@@ -417,7 +417,18 @@ export interface AsrModelInfo {
   fileSizeMb: number;
 }
 
+export interface HearingAlertModelStatus {
+  needsRepair?: boolean;
+  runtimeReady: boolean;
+  installed: boolean;
+  downloading: boolean;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
 export interface HearingEngineStatus {
+  inputDevices?: string[];
+  defaultInputDevice?: string | null;
   asrBinaryReady: boolean;
   asrBinaryPath: string;
   models: AsrModelInfo[];
@@ -437,7 +448,30 @@ export interface AsrDownloadProgress {
   error?: string | null;
 }
 
+export interface HearingTask {
+  taskId: string;
+  caseId: string;
+  proceedingId: string;
+  sessionId: string;
+}
+
+export interface HearingProgress extends HearingTask {
+  pending: number;
+  finished: boolean;
+}
+
 export interface HearingUtteranceResult {
+  continuation?: boolean;
+  voiceContinuation?: boolean;
+  backfillClusters?: string[];
+  shortSpeech?: boolean;
+  reviewReason?: string | null;
+  alternativeText?: string | null;
+  additionalText?: string | null;
+  candidateSources?: string[];
+  recognitionDelayMs?: number;
+  replayId?: string | null;
+  replayRemainingMs?: number | null;
   skipped: boolean;
   text: string;
   clusterId: string;

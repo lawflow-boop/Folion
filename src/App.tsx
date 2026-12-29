@@ -2452,6 +2452,9 @@ export default function App() {
           casePath={activeCase?.path || ''}
           proceedingId={activeProceeding?.id || 'proc-1'}
           proceedingStage={activeProceeding?.stage || activeCase?.stage || '一审'}
+          caseNumber={selectedCase?.caseNumber}
+          court={selectedCase?.court}
+          causeOfAction={selectedCase?.causeOfAction}
           ourRole={selectedCase?.role || ''}
           ourParty={activeCase?.ourParty || ''}
           opposingParty={activeCase?.opposingParty || ''}

@@ -3454,3 +3454,1752 @@ test('audit4 correcting an ungrouped name cannot relabel a real voice group',asy
   await page.waitForFunction(k=>JSON.parse(localStorage[k])[0].lines[0].role==='judge',h);
   assert.deepEqual((await read(page,h))[0].lines.map(l=>l.role),['judge','other']);
 });
+
+// Render the Beta cockpit with the real event subscribers and command adapters.
+// The mock never opens a device, connects to a service or decodes audio.
+async function betaMicFixture(t, configured=true) {
+  const page = await browser.newPage({viewport:{width:1024,height:680},reducedMotion:'reduce'});
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  await page.route('**/*',r => r.request().url().startsWith(url) ? r.continue() : r.abort());
+  await page.route('**/src/App.tsx*',r=>r.fulfill({contentType:'text/javascript',body:`
+    import {HearingCockpit} from '/src/components/HearingCockpit.tsx';
+    import {backend} from '/src/lib/backend.ts';
+    document.getElementById('root').className='flex h-screen';
+    window.events={}; window.commands=[]; window.prompts=[]; window.plays=0;
+    window.Audio=class {
+      play(){ window.plays++; window.audio=this; return Promise.resolve(); }
+      pause(){ this.paused=true; }
+      removeAttribute(name){ delete this[name]; }
+      load(){}
+    };
+    window.__TAURI_INTERNALS__={
+      transformCallback:f=>f,
+      invoke:async (cmd,args)=>{
+        if(cmd==='plugin:event|listen') { events[args.event.split('//')[1]]=args.handler; return 1; }
+        if(cmd==='get_hearing_engine_status') return {activeModelId:'mock',asrBinaryReady:true,
+          models:[{id:'live-zh-v1',downloaded:window.livePack!==false}],inputDevices:['模拟内置','模拟外接'],defaultInputDevice:'模拟内置'};
+        commands.push(cmd);
+        if(cmd==='start_hearing_alerts') return {ready:false,status:'本机规则提示 · 模拟模型未就绪'};
+        if(cmd==='hearing_alert_sources') {
+          window.lookup=args.text;
+          return window.mockSources || [];
+        }
+        if(cmd==='start_hearing_mic_native') window.owner=args;
+        if(cmd==='stop_hearing_mic_native') window.stopped=args.taskId;
+        if(cmd==='test_hearing_mic' || cmd==='replay_hearing_clip') return new Promise((resolve,reject)=>{
+          window.request={args,resolve,reject,num:(window.request?.num||0)+1};
+        });
+      }
+    };
+    window.emit=(event,extra)=>events['hearing-'+event]({payload:{...owner,...extra}});
+    window.speak=extra=>emit('utterance',{speakerLabel:'审判长',speakerRole:'judge',clusterId:'voice-1',
+      time:'10:15:23',text:'请被告说明是否已支付六元？',reviewReason:'数字不一致',alternativeText:'请被告说明是否已支付九元？',...extra});
+    backend.runPiQuery=async req=>{prompts.push(req.query);return {verifiedText:'模拟建议'+prompts.length,cites:[]}};
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}});
+    export default HearingCockpit.bind(null, {caseId:'demo-case-1',proceedingId:'proc-1',caseName:'虚构模拟',
+      ourRole:'被告',caseFiles:['材料一','材料二'].map(folder=>({
+        id:folder,kind:'file',name:'模拟回单.txt',relPath:folder+'/模拟回单.txt',path:'/demo/'+folder+'/模拟回单.txt',
+        children:[],size:10,ext:'txt',readonly:false
+      })),answerReady:${Boolean(configured)},answerModel:'模拟',onToast:text=>{window.notice=text}});
+  `}));
+  await page.addInitScript(key => {
+    localStorage[key]=JSON.stringify(['模拟一','模拟二'].map(title=>({id:title,title,createdAt:'2026',lines:[]})));
+  },h);
+  await page.goto(url);
+  await page.waitForFunction(()=>window.events?.['hearing-engine-fallback']);
+  return page;
+}
+
+test('beta4 audio options keep one record action and require explicit permission before the test',async t=>{
+  const page=await betaMicFixture(t);
+  const options=page.getByTitle('录音选项');
+  const mic=page.getByLabel('本次录音麦克风');
+  const record=page.getByRole('button',{name:'录音',exact:true});
+  await record.waitFor();
+  assert.ok(!await mic.isVisible());
+  await options.click();
+  await mic.selectOption('模拟外接');
+  const menu = await mic.evaluate(el=>el.closest('details').querySelector('summary + div').getBoundingClientRect().toJSON());
+  const reminder = await page.getByText(/本功能仅适用于模拟庭审/).boundingBox();
+  assert.ok(menu.y>=0 && menu.y+menu.height<=reminder.y && menu.x>=0 && menu.right<=1024);
+  assert.deepEqual(await page.evaluate(()=>commands),[]);
+  await click(page,'试音');
+  await page.waitForFunction(()=>window.request?.num===1);
+  assert.deepEqual(await page.evaluate(()=>commands),['prepare_hearing_mic','test_hearing_mic']);
+  assert.equal(await page.evaluate(()=>request.args.inputDevice),'模拟外接');
+  assert.ok(await record.isDisabled());
+  await page.getByText(/试音中.*5 秒.*安静 1 秒.*说话 4 秒/).waitFor();
+  await options.click();
+  assert.ok(await mic.isDisabled());
+  await page.evaluate(()=>request.resolve('模拟诊断完成'));
+  await page.getByText('模拟诊断完成').waitFor();
+  await page.getByLabel('关闭试音结果').click();
+  await record.click();
+  await click(page,'停止录音');
+  await record.waitFor();
+  assert.deepEqual(await page.evaluate(()=>[owner.expectedEngine,owner.inputDevice,stopped===owner.taskId]),['local','模拟外接',true]);
+  await options.click();
+  assert.equal(await mic.inputValue(),'');
+  await click(page,'试音');
+  await page.waitForFunction(()=>request.num===2);
+  await click(page,'模拟二');
+  await page.evaluate(()=>request.resolve('不应显示的旧诊断'));
+  await page.getByText(/结束上一场试音/).waitFor({state:'hidden'});
+  assert.equal(await page.getByText(/旧诊断/).count(),0);
+  assert.ok((await read(page,h)).every(s=>!s.lines.length));
+});
+
+test('beta4 audio review separates speakers and excludes partials and both candidates from AI',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await click(page,'开启自动拟答');
+  await page.evaluate(()=>{
+    emit('partial',{text:'临时模拟字幕'});
+    for(const k of ['caseId','proceedingId','taskId','sessionId']) emit('partial',{[k]:'wrong',text:'其他场次'});
+    speak({});
+    speak({text:'模拟短句',shortSpeech:true,reviewReason:null,alternativeText:null});
+    speak({text:'模拟短句二',shortSpeech:true,reviewReason:null,alternativeText:null});
+    speak({text:'普通发言',reviewReason:null,alternativeText:null});
+  });
+  const partial=page.getByText('临时模拟字幕',{exact:true});
+  await partial.waitFor();
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===4,h);
+  const [amount,a,b]=(await read(page,h))[0].lines;
+  assert.equal(amount.clusterId,'voice-1');
+  assert.equal(amount.role,'judge');
+  assert.notEqual(a.clusterId,b.clusterId);
+  assert.ok(a.clusterId.startsWith('unbound-') && a.role==='other');
+  assert.equal(await page.getByTitle('请先核对发言文字').count(),3);
+  assert.equal(await page.getByRole('button',{name:'立即拟答',disabled:true}).count(),3);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  await page.getByRole('button',{name:'复制',exact:true}).click();
+  assert.match(await page.evaluate(()=>copied),/【待核 · 数字不一致】.*六元/);
+  assert.doesNotMatch(await page.evaluate(()=>copied),/临时模拟字幕|九元/);
+  const chat=page.getByPlaceholder(/^结合当前庭审笔录/);
+  await chat.fill('整理模拟记录');
+  await chat.press('Enter');
+  await page.waitForFunction(()=>prompts.length===1);
+  assert.doesNotMatch(await page.evaluate(()=>prompts[0]),/临时模拟字幕|模拟短句|六元|九元/);
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/htask-|临时模拟字幕/);
+  await page.evaluate(()=>emit('partial',{text:''}));
+  await partial.waitFor({state:'hidden'});
+  await click(page,'待核 · 数字不一致');
+  await page.getByRole('button',{name:/候选二/}).click();
+  await click(page,'保存');
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines[0].text.includes('九元'),h);
+  const reviewed=(await read(page,h))[0].lines[0];
+  assert.ok(!reviewed.reviewReason && !reviewed.alternativeText);
+  await page.getByRole('button',{name:'立即拟答'}).first().click();
+  await page.waitForFunction(()=>prompts.length===2);
+  assert.match(await page.evaluate(()=>prompts[1]),/九元/);
+  await click(page,'短句待核');
+  const field=page.getByLabel('核对发言文字');
+  await field.fill('不认可');
+  await field.press('Enter');
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines[1].text==='不认可',h);
+  assert.ok(!(await read(page,h))[0].lines[1].shortSpeechPending);
+  await click(page,'模拟二');
+  await page.getByText('开启自动拟答',{exact:true}).waitFor();
+  assert.ok(await page.evaluate(()=>stopped===owner.taskId));
+});
+
+test('beta4 audio replay follows the native lifetime, stops on navigation and waits for finished',async t=>{
+  const page=await betaMicFixture(t);
+  await page.evaluate(()=>document.documentElement.dataset.theme='dark');
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    emit('progress',{pending:2,finished:false});
+    emit('engine-fallback',{activeEngine:'local-gap',reason:'虚构未识别片段'});
+    speak({replayId:'expired-handle',replayRemainingMs:100});
+  });
+  const replay=page.getByRole('button',{name:'回听',exact:true});
+  await page.getByText(/还有 2 段待处理/).waitFor();
+  await page.getByText('虚构未识别片段').waitFor();
+  await replay.waitFor({state:'hidden'});
+  await page.evaluate(()=>speak({replayId:'clip-handle',replayRemainingMs:20000}));
+  await replay.waitFor();
+  assert.equal(await page.evaluate(()=>!!window.request || !!plays),false);
+  assert.match(await replay.getAttribute('title'),/耳机/);
+  await replay.click();
+  await page.waitForFunction(()=>window.request?.num===1);
+  assert.ok(await page.evaluate(()=>['taskId','caseId','proceedingId','sessionId'].every(k=>request.args[k]===owner[k]) &&
+    request.args.replayId==='clip-handle'));
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await page.waitForFunction(()=>plays===1);
+  await click(page,'停止回听');
+  assert.ok(await page.evaluate(()=>audio.paused && !audio.src));
+  await replay.click();
+  await page.waitForFunction(()=>request.num===2);
+  await click(page,'模拟二');
+  await page.getByRole('button',{name:'上一场整理中',disabled:true}).waitFor();
+  await page.evaluate(()=>{
+    request.resolve('UklGRg==');
+    speak({text:'晚到的末句',replayId:'late-handle',replayRemainingMs:5000});
+    emit('progress',{pending:0,finished:false});
+    for(const k of ['caseId','proceedingId','taskId','sessionId']) emit('progress',{[k]:'wrong',pending:0,finished:true});
+  });
+  await page.waitForFunction(key=>localStorage[key].includes('晚到的末句'),h);
+  assert.equal((await read(page,h))[1].lines.length,0);
+  assert.equal(await page.getByText(/虚构未识别片段|晚到的末句/).count(),0);
+  await click(page,'模拟一');
+  await page.getByRole('button',{name:'笔录整理中',disabled:true}).waitFor();
+  assert.equal(await replay.count(),0);
+  assert.equal(await page.evaluate(()=>plays),1);
+  await page.evaluate(()=>emit('progress',{pending:0,finished:true}));
+  await page.getByRole('button',{name:'录音',exact:true,disabled:false}).waitFor();
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/htask-|clip-handle|late-handle|replayId|UklGRg|audio\/wav/);
+});
+
+test('beta4 far field is opt-in for a single recording and review navigation follows the active session',async t=>{
+  const page=await betaMicFixture(t);
+  const menu=page.getByTitle('录音选项');
+  const farField=page.getByRole('checkbox',{name:'远场收音'});
+  await menu.click();
+  assert.equal(await farField.isChecked(),false);
+  await farField.check();
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>owner.farField),true);
+  await menu.click();
+  assert.ok(await farField.isDisabled() && await farField.isChecked());
+  await menu.click();
+  await page.evaluate(()=>{
+    speak({text:'模拟待核第一句',reviewReason:'数字不一致'});
+    speak({text:'模拟正常发言',reviewReason:null});
+    speak({text:'模拟待核第二句',reviewReason:'否定表述不一致'});
+  });
+  const jump=page.getByTitle('跳至下一条待核发言');
+  await jump.waitFor();
+  assert.match(await jump.innerText(),/2 条待核/);
+  for(const reason of ['数字不一致','否定表述不一致','数字不一致']){
+    await jump.click();
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent),'待核 · '+reason);
+  }
+  await page.keyboard.press('Enter');
+  const editor=page.getByLabel('核对发言文字');
+  await editor.fill('模拟人工校对');
+  await jump.click();
+  assert.equal(await editor.inputValue(),'模拟人工校对');
+  await editor.press('Enter');
+  await page.waitForFunction(()=>document.querySelector('[title="跳至下一条待核发言"]')?.textContent.includes('1 条待核'));
+  await jump.click();
+  assert.equal(await page.evaluate(()=>document.activeElement.textContent),'待核 · 否定表述不一致');
+  await click(page,'模拟二');
+  await jump.waitFor({state:'hidden'});
+  await page.getByRole('button',{name:'录音',exact:true}).waitFor();
+  await menu.click();
+  assert.equal(await farField.isChecked(),false);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>owner.farField),false);
+  await click(page,'停止录音');
+});
+
+test('beta4 far field checks the local pack both in the menu and before recording',async t=>{
+  const page=await betaMicFixture(t);
+  const menu=page.getByTitle('录音选项');
+  const farField=page.getByRole('checkbox',{name:'远场收音'});
+  await page.evaluate(()=>{ window.livePack=false; });
+  await menu.click();
+  await page.getByText('请先下载「实时字幕与多人分段」',{exact:true}).waitFor();
+  assert.ok(await farField.isDisabled());
+  await menu.click();
+  await page.evaluate(()=>{ window.livePack=true; });
+  await menu.click();
+  await farField.check();
+  await page.evaluate(()=>{ window.livePack=false; });
+  await click(page,'录音');
+  await page.getByText(/远场收音依赖的语音包已不可用/).waitFor();
+  assert.equal(await page.evaluate(()=>!!window.owner),false);
+  await menu.click();
+  assert.ok(await farField.isDisabled() && !await farField.isChecked());
+});
+
+test('beta4 local alerts are optional, temporary, evidence-linked and independent of auto answers',async t=>{
+  const page=await betaMicFixture(t);
+  await page.evaluate(async()=>{
+    document.documentElement.dataset.theme='dark';
+    const {backend}=await import('/src/lib/backend.ts');
+    backend.readFileText=async path=>{window.opened=path;return {content:'虚构回单内容',isText:true}};
+    window.mockSources=[
+      {relPath:'材料二/模拟回单.txt',fileName:'模拟回单.txt',paraIndex:2,snippet:'虚构回单摘录'},
+      {relPath:'已移除/模拟回单.txt',fileName:'模拟回单.txt',paraIndex:1,page:4,snippet:'虚构材料摘录'},
+    ];
+  });
+  const menu=page.getByTitle('录音选项');
+  const option=page.getByRole('checkbox',{name:'主动提醒',exact:true});
+  await menu.click();
+  assert.equal(await option.isChecked(),false);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>speak({text:'请被告说明付款情况。',reviewReason:null,alternativeText:null}));
+  await page.getByText('请被告说明付款情况。',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>commands.some(cmd=>cmd.includes('hearing_alert'))),false);
+  await menu.click();
+  await option.check();
+  await page.getByText('本机规则提示 · 模拟模型未就绪',{exact:true}).waitFor();
+  assert.equal(await page.getByText('未核验 · 主动提醒',{exact:true}).count(),0);
+  await page.evaluate(()=>speak({}));
+  await page.getByText('待核 · 数字不一致',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>!!window.lookup),false);
+  await page.evaluate(()=>speak({text:'收到了30万元，但属于另一份合同。',speakerLabel:'对方代理人',
+    speakerRole:'opposing',clusterId:'voice-2',reviewReason:null,alternativeText:null}));
+  const panel=page.getByRole('region',{name:'本场主动提醒'});
+  await panel.getByText('未核验 · 主动提醒',{exact:true}).waitFor();
+  await panel.getByText('虚构回单摘录',{exact:true}).waitFor();
+  assert.match(await panel.innerText(),/可追问/);
+  assert.match(await panel.innerText(),/建议发言/);
+  assert.match(await panel.innerText(),/原发言.*30万元/);
+  assert.equal(await page.evaluate(()=>lookup),'收到了30万元，但属于另一份合同。');
+  assert.equal(await page.evaluate(()=>commands.includes('infer_hearing_alert') || !!prompts.length),false);
+  await panel.getByRole('button',{name:/模拟回单.txt.*第 4 页/}).click();
+  await page.waitForFunction(()=>notice.includes('无法定位'));
+  assert.equal(await page.evaluate(()=>!!window.opened),false);
+  await panel.getByRole('button',{name:/模拟回单.txt.*第 3 段/}).click();
+  await page.waitForFunction(()=>!!window.opened);
+  assert.equal(await page.evaluate(()=>window.opened),'/demo/材料二/模拟回单.txt');
+  await page.keyboard.press('Escape');
+  await panel.getByRole('button',{name:/忽略提醒/}).click();
+  await panel.waitFor({state:'hidden'});
+  await click(page,'开启自动拟答');
+  await page.getByRole('button',{name:'关闭主动提醒'}).click();
+  await page.getByText('自动拟答开',{exact:true}).waitFor();
+  await menu.click();
+  await option.check();
+  await click(page,'模拟二');
+  await menu.click();
+  assert.equal(await option.isChecked(),false);
+  await page.waitForFunction(()=>commands.filter(cmd=>cmd==='stop_hearing_alerts').length===2);
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/虚构回单摘录|本机规则提示|可追问/);
+});
+
+test('beta4 alert model settings in browser mode never invent a local installation',async t=>{
+  const page=await open(t);
+  await page.getByTitle('设置 (⌘,)').click();
+  await click(page,'庭审与语音');
+  const section=page.getByRole('region',{name:'主动提醒模型'});
+  await section.getByText(/桌面端查看本机状态/).waitFor();
+  assert.equal(await section.getByRole('button').count(),0);
+  assert.doesNotMatch(await section.innerText(),/模型已安装|已检测到 llama-server/);
+});
+
+test('beta4 alert model settings only download on demand and resume visible background progress',async t=>{
+  const page=await open(t);
+  await page.setViewportSize({width:1024,height:680});
+  await page.getByTitle('设置 (⌘,)').click();
+  await page.getByText('庭审与语音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    window.checks=0;
+    window.downloads=0;
+    window.unexpected=[];
+    window.model={runtimeReady:false,installed:false,downloading:false,downloadedBytes:0,totalBytes:6716356800};
+    window.__TAURI_INTERNALS__={invoke:async cmd=>{
+      if (cmd==='hearing_alert_model_status') {
+        checks++;
+        if(window.failCheck)throw Error('模拟读取失败');
+        return {...model};
+      }
+      if (cmd==='download_hearing_alert_model') {
+        downloads++;
+        model.downloading=true;
+        return new Promise((resolve,reject)=>{window.transfer={resolve,reject}});
+      }
+      unexpected.push(cmd);
+      throw Error(cmd);
+    }};
+  });
+  const section=page.getByRole('region',{name:'主动提醒模型'});
+  const hearing=()=>click(page,'庭审与语音');
+  await hearing();
+  await section.getByText(/未检测到 llama-server/).waitFor();
+  assert.match(await section.innerText(),/6\.72 GB/);
+  const download=section.getByRole('button',{name:'下载模型',exact:true});
+  await download.evaluate(button=>{button.click();button.click()});
+  await page.waitForFunction(()=>!!window.transfer);
+  assert.equal(await page.evaluate(()=>downloads),1);
+  await page.evaluate(()=>{
+    Object.assign(model,{downloading:false,downloadedBytes:3358178400});
+    transfer.reject('模拟网络中断');
+  });
+  await section.getByText(/模拟网络中断/).waitFor();
+  const resume=section.getByRole('button',{name:'继续下载'});
+  await resume.waitFor();
+  assert.match(await section.innerText(),/50%/);
+  await resume.click();
+  await page.waitForFunction(()=>downloads===2);
+  await section.getByRole('button',{name:'下载中…',disabled:true}).waitFor();
+  await click(page,'AI 模型');
+  await section.waitFor({state:'hidden'});
+  const backgroundChecks=await page.evaluate(()=>checks);
+  await page.waitForTimeout(1700);
+  assert.equal(await page.evaluate(()=>checks),backgroundChecks);
+  await page.evaluate(()=>{ model.downloadedBytes=model.totalBytes*0.75; });
+  await hearing();
+  await section.getByText(/75%/).waitFor();
+  assert.equal(await page.evaluate(()=>downloads),2);
+  await page.evaluate(()=>{
+    Object.defineProperty(document,'hidden',{configurable:true,value:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const hiddenChecks=await page.evaluate(()=>checks);
+  await page.waitForTimeout(1700);
+  assert.equal(await page.evaluate(()=>checks),hiddenChecks);
+  await page.evaluate(()=>{
+    document.documentElement.dataset.theme='dark';
+    model.downloadedBytes=model.totalBytes+100000000; // Simulate an overshoot reported by another process.
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await section.getByText('下载完成，正在校验',{exact:true}).waitFor();
+  assert.equal(await section.getByRole('progressbar').getAttribute('aria-valuenow'),'100');
+  assert.ok((await section.innerText()).includes('6.72 / 6.72 GB · 100%'));
+  assert.equal(await section.getByText('模型已安装',{exact:true}).count(),0);
+  await page.evaluate(()=>{
+    Object.assign(model,{installed:true,downloading:false,runtimeReady:true});
+    transfer.resolve();
+  });
+  await section.getByText('模型已安装',{exact:true}).waitFor();
+  assert.equal(await section.getByRole('button').count(),0);
+  const finalChecks=await page.evaluate(()=>checks);
+  await page.waitForTimeout(1700);
+  assert.equal(await page.evaluate(()=>checks),finalChecks);
+  assert.deepEqual(await page.evaluate(()=>unexpected.filter(cmd=>/hearing_alert|save_workspace|ai_model/.test(cmd))),[]);
+  await click(page,'AI 模型');
+  await page.evaluate(()=>{window.failCheck=true});
+  await hearing();
+  await section.getByText('无法确认本机模型状态。').waitFor();
+  await page.evaluate(()=>{window.failCheck=false;model.runtimeReady=false});
+  await section.getByRole('button',{name:'重新检查'}).click();
+  await section.getByText(/未检测到 llama-server/).waitFor();
+  assert.equal(await page.evaluate(()=>downloads),2);
+});
+
+test('beta4 delayed local alerts discard stale model replies and retain rules on failure',async t=>{
+  const page=await betaMicFixture(t);
+  await page.evaluate(()=>{
+    const bridge=window.__TAURI_INTERNALS__;
+    const invoke=bridge.invoke;
+    window.jobs={start_hearing_alerts:[],hearing_alert_sources:[],infer_hearing_alert:[]};
+    bridge.invoke=(name,args)=>Object.hasOwn(jobs,name)
+      ? new Promise((resolve,reject)=>jobs[name].push({args,resolve,reject}))
+      : invoke(name,args);
+    window.line=n=>speak({clusterId:'mock-'+n,text:'请被告说明第'+n+'笔付款情况。',reviewReason:null,alternativeText:null});
+  });
+  const release=async(name,index,value,fail=false)=>{
+    await page.waitForFunction(([key,i])=>!!jobs[key][i],[name,index]);
+    await page.evaluate(async([key,i,result,failed])=>{
+      jobs[key][i][failed?'reject':'resolve'](result);
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+    },[name,index,value,fail]);
+  };
+  const enable=async index=>{
+    await page.getByTitle('录音选项').click();
+    await page.getByRole('checkbox',{name:'主动提醒',exact:true}).check();
+    await release('start_hearing_alerts',index,{ready:true,status:'模拟本机模型就绪'});
+    await page.getByText('模拟本机模型就绪',{exact:true}).waitFor();
+  };
+  const queue=async index=>{
+    await page.evaluate(n=>line(n),index+1);
+    await release('hearing_alert_sources',index,[{fileName:'模拟回单.txt',relPath:'材料一/模拟回单.txt',paraIndex:0,snippet:'模拟凭据'+index}]);
+    await page.waitForFunction(i=>!!jobs.infer_hearing_alert[i],index);
+    const request=await page.evaluate(i=>jobs.infer_hearing_alert[i].args.request,index);
+    assert.equal(request.text,'请被告说明第'+(index+1)+'笔付款情况。');
+    assert.equal(request.cites[0].snippet,'模拟凭据'+index);
+  };
+  const answer=advice=>({advice,question:'模拟追问',statement:'模拟拟议发言'});
+  const panel=page.getByRole('region',{name:'本场主动提醒'});
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>line(0));
+  await page.getByText('请被告说明第0笔付款情况。',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>jobs.start_hearing_alerts.length),0);
+  await enable(0);
+  assert.equal(await page.evaluate(()=>jobs.hearing_alert_sources.length),0);
+  await queue(0);
+  await release('infer_hearing_alert',0,answer('本场模拟模型建议'));
+  await panel.getByText('本场模拟模型建议',{exact:true}).waitFor();
+  await queue(1);
+  await release('infer_hearing_alert',1,'模拟推理失败',true);
+  await page.getByText(/已保留核对提示/).waitFor();
+  const fallback=panel.locator('article').filter({hasText:'第2笔付款情况'});
+  await fallback.getByText('本机规则提示',{exact:true}).waitFor();
+  assert.match(await fallback.innerText(),/先核对提问指向/);
+  await queue(2);
+  await page.getByTitle('修改本条识别文字').last().click();
+  const edit=page.getByLabel('核对发言文字');
+  await edit.fill('已更正，休庭。');
+  await edit.press('Enter');
+  await panel.waitFor({state:'hidden'});
+  await release('infer_hearing_alert',2,answer('旧原文迟到建议'));
+  assert.equal(await panel.count(),0);
+  await queue(3);
+  await page.getByRole('button',{name:'关闭主动提醒'}).click();
+  await enable(1);
+  await release('infer_hearing_alert',3,answer('关闭前迟到建议'));
+  assert.equal(await panel.count(),0);
+  await queue(4);
+  await click(page,'模拟二');
+  await page.getByRole('button',{name:'录音',exact:true}).waitFor();
+  await enable(2);
+  await release('infer_hearing_alert',4,answer('跨场迟到建议'));
+  assert.equal(await panel.count(),0);
+  assert.doesNotMatch(await page.locator('body').innerText(),/迟到建议|本场模拟模型建议/);
+  assert.deepEqual(await page.evaluate(()=>[jobs.hearing_alert_sources.length,jobs.infer_hearing_alert.length,prompts.length]),[5,5,0]);
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/迟到建议|本场模拟模型建议|模拟拟议发言/);
+});
+
+test('beta4 short reply menu fills drafts only, keeps candidates and requires manual saving',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    speak({shortSpeech:true,text:'无论可',alternativeText:'不认可',reviewReason:null,
+      replayId:'manual-test',replayRemainingMs:30000});
+    speak({text:'模拟长句待核内容'});
+  });
+  const menu=page.locator('details').filter({has:page.getByText('常用短答',{exact:true})});
+  const input=page.getByLabel('核对发言文字');
+  const pending=page.getByText('短句待核',{exact:true});
+  await pending.waitFor();
+  assert.equal(await menu.count(),0);
+  await click(page,'待核 · 数字不一致');
+  await input.waitFor();
+  assert.equal(await menu.count(),0);
+  await click(page,'取消');
+  await pending.click();
+  assert.equal(await menu.evaluate(el=>el.open),false);
+  assert.equal(await input.inputValue(),'无论可');
+  await page.getByRole('button',{name:/候选一/}).waitFor();
+  await page.getByRole('button',{name:/候选二/}).waitFor();
+  await page.getByRole('button',{name:'回听',exact:true}).waitFor();
+  await input.fill('模拟手改草稿');
+  await click(page,'常用短答');
+  const options=menu.getByRole('button');
+  assert.deepEqual(await options.allTextContents(),['认可','不认可','有异议','无异议','同意','不同意','有','没有']);
+  assert.equal(await menu.locator('[aria-pressed], [aria-selected], [checked]').count(),0);
+  assert.ok(await menu.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  assert.equal(await input.inputValue(),'模拟手改草稿');
+  await click(page,'待核 · 数字不一致');
+  assert.equal(await input.inputValue(),'模拟手改草稿');
+  const fill=async text=>menu.getByRole('button',{name:text,exact:true}).click();
+  await fill('有异议');
+  await fill('无异议');
+  assert.equal(await input.inputValue(),'无异议');
+  await fill('恢复填入前的文字');
+  assert.equal(await input.inputValue(),'模拟手改草稿');
+  await fill('不同意');
+  await click(page,'取消');
+  await pending.waitFor();
+  const original=(await read(page,h))[0].lines[0];
+  assert.ok(original.shortSpeechPending && original.text==='无论可' && original.alternativeText==='不认可');
+  await page.evaluate(()=>document.documentElement.dataset.theme='dark');
+  await pending.click();
+  assert.equal(await menu.evaluate(el=>el.open),false);
+  await click(page,'常用短答');
+  await fill('不认可');
+  assert.equal(await input.inputValue(),'不认可');
+  assert.ok((await read(page,h))[0].lines[0].shortSpeechPending);
+  assert.equal(await page.evaluate(()=>prompts.length+plays),0);
+  await click(page,'保存');
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines[0].text==='不认可',h);
+  const saved=(await read(page,h))[0].lines[0];
+  assert.ok(!saved.shortSpeechPending && !saved.alternativeText);
+  await page.getByTitle('修改本条识别文字').first().click();
+  await input.waitFor();
+  assert.equal(await menu.count(),0);
+  assert.equal(await page.evaluate(()=>prompts.length+plays),0);
+});
+
+test('beta4 a speech gap allows replay and explicit manual transcription without submitting a placeholder',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>speak({text:'〔未识别出文字〕',reviewReason:'请补录原话',speakerRole:'other',
+    speakerLabel:'身份待核',clusterId:'unbound-fake',replayId:'tmp-gap',replayRemainingMs:29000,alternativeText:null}));
+  await page.getByRole('button',{name:'待核 · 请补录原话'}).click();
+  const input=page.getByLabel('核对发言文字');
+  assert.equal(await input.inputValue(),'');
+  await page.getByRole('button',{name:'回听',exact:true}).click();
+  await page.waitForFunction(()=>window.request?.args?.replayId==='tmp-gap');
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await input.fill('〔未识别出文字〕');
+  await input.press('Enter');
+  await input.waitFor();
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  await input.fill('我方尚未收到货款。');
+  await input.press('Enter');
+  await page.getByText('我方尚未收到货款。',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'待核 · 请补录原话'}).count(),0);
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/tmp-gap|UklGRg/);
+});
+
+test('beta4 continuous speech keeps one heading and joins numbers without inventing punctuation',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    window.say=(text,time,extra={})=>speak({text,time,clusterId:'reliable',speakerLabel:'证人甲',speakerRole:'other',
+      alternativeText:null,reviewReason:null,...extra});
+    say('我向广','10:10:01');
+    say('州示例公司支付了35','10:10:03',{continuation:true});
+    say('万元。','10:10:07',{continuation:true});
+    say('另付七元。','10:10:09',{reviewReason:'数字不一致',alternativeText:'另付十元。',replayId:'clip-A',replayRemainingMs:30000});
+    say('尾款未付。','10:10:11',{reviewReason:'否定表述不一致',alternativeText:'尾款已付。',replayId:'clip-B',replayRemainingMs:30000});
+  });
+  await page.getByText('待核 · 否定表述不一致',{exact:true}).waitFor();
+  const copy=page.getByRole('button',{name:'复制',exact:true});
+  await copy.click();
+  const copied=await page.evaluate(()=>window.copied);
+  assert.match(copied,/我向广州示例公司支付了35万元。/);
+  assert.equal((copied.match(/证人甲：/g)||[]).length,1);
+  assert.match(copied,/10:10:01.*【待核 · 数字不一致】另付七元。.*【待核 · 否定表述不一致】尾款未付。/);
+  assert.doesNotMatch(copied,/另付十元|尾款已付/);
+  assert.equal(await page.getByText('证人甲：',{exact:true}).count(),1);
+  assert.equal(await page.getByText('10:10:01',{exact:true}).count(),1);
+  assert.equal(await page.getByText('10:10:09',{exact:true}).count(),0);
+  assert.equal(await page.getByRole('button',{name:'立即拟答',disabled:true}).count(),2);
+  const replay=page.getByRole('button',{name:'回听',exact:true});
+  assert.equal(await replay.count(),2);
+  await replay.nth(1).click();
+  await page.waitForFunction(()=>window.request?.args.replayId==='clip-B');
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await click(page,'停止回听');
+  const chat=page.getByPlaceholder(/^结合当前庭审笔录/);
+  await chat.fill('整理模拟发言');
+  await chat.press('Enter');
+  await page.waitForFunction(()=>prompts.length===1);
+  const prompt=await page.evaluate(()=>prompts[0]);
+  assert.match(prompt,/我向广州示例公司支付了35万元。/);
+  assert.doesNotMatch(prompt,/另付七元|尾款未付|另付十元|尾款已付/);
+  await click(page,'待核 · 数字不一致');
+  await page.getByLabel('核对发言文字').fill('人工修订七元。');
+  await page.evaluate(()=>say('后来又收到一份回单。','10:10:14'));
+  await click(page,'保存');
+  await page.waitForFunction(key=>localStorage[key].includes('人工修订七元。'),h);
+  assert.equal(await replay.count(),1);
+  assert.equal(await page.getByText('待核 · 否定表述不一致',{exact:true}).count(),1);
+  assert.equal(await page.getByText('证人甲：',{exact:true}).count(),1);
+  const stored=(await read(page,h))[0].lines;
+  assert.ok(stored.some(line=>line.text==='人工修订七元。') && stored.some(line=>line.text==='后来又收到一份回单。'));
+  // Correct just the second part without reassigning the first or third.
+  await page.evaluate(()=>document.documentElement.dataset.theme='dark');
+  await page.getByRole('button',{name:'更正第 2 条发言人',exact:true}).click();
+  await page.getByPlaceholder('输入身份或保留 说话人 1').fill('证人乙');
+  await click(page,'仅改此条');
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines[1].speaker==='证人乙：',h);
+  const edited=(await read(page,h))[0].lines;
+  assert.equal(edited[1].text,'人工修订七元。');
+  assert.deepEqual(edited.map(line=>line.speaker),['证人甲：','证人乙：','证人甲：','证人甲：']);
+  assert.equal(await page.getByText('证人甲：',{exact:true}).count(),2);
+  assert.equal(await replay.count(),1);
+  assert.ok(await page.getByText('证人乙：',{exact:true}).evaluate(el=>{
+    const canvas=el.closest('section');
+    return canvas.scrollWidth<=canvas.clientWidth;
+  }));
+});
+
+test('beta4 continuous speech keeps changes of speaker, manual identity and separate recordings apart',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    window.turn=(text,extra={})=>speak({text,clusterId:'first',speakerLabel:'代理人',speakerRole:'other',time:'10:10:01',
+      reviewReason:null,alternativeText:null,continuation:true,...extra});
+    turn('首位发言');
+    turn('同名不同人',{clusterId:'second'});
+    turn('角色不同',{clusterId:'second',speakerRole:'ours'});
+    turn('人工更正',{clusterId:'second',speakerRole:'ours',matchReason:'人工更正'});
+    turn('身份待核',{clusterId:'unbound-test',speakerLabel:'身份待核'});
+    turn('交叠发言',{clusterId:'unbound-2',speakerLabel:'多人待核'});
+    turn('没有',{shortSpeech:true});
+    turn('重新发言');
+  });
+  await page.getByText('重新发言',{exact:true}).waitFor();
+  await click(page,'停止录音');
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>turn('新录音'));
+  await page.waitForFunction(key=>localStorage[key].includes('新录音'),h);
+  await page.getByRole('button',{name:'复制',exact:true}).click();
+  assert.equal((await page.evaluate(()=>copied)).split('\n').length,9);
+  assert.equal((await read(page,h))[0].lines.length,9);
+  assert.equal(await page.getByText('代理人：',{exact:true}).count(),6);
+});
+
+test('beta4 continuous speech rolls the last capture time through a 90 second monologue',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    const say=(time,text)=>speak({time,text,reviewReason:null,alternativeText:null});
+    for(let i=0;i<=9;i++){
+      const time=new Date((10*3600+i*10)*1000).toISOString().slice(11,19);
+      say(time,'模拟第'+i+'段。');
+    }
+    say('10:02:01','停顿后继续。');
+  });
+  await page.waitForFunction(key=>localStorage[key].includes('停顿后继续。'),h);
+  const lines=(await read(page,h))[0].lines;
+  assert.equal(lines.length,2);
+  assert.equal(lines[0].time,'10:00:00');
+  assert.equal(lines[0].lastSpeechTime,'10:01:30');
+  assert.equal(lines[1].time,'10:02:01');
+  assert.equal(await page.getByText('审判长：',{exact:true}).count(),2);
+  await page.getByRole('button',{name:'复制',exact:true}).click();
+  const printed=await page.evaluate(()=>copied.split('\n'));
+  assert.equal(printed.length,2);
+  assert.equal(printed[0],'- [10:00:00] **审判长：**'+Array.from({length:10},(_,i)=>'模拟第'+i+'段。').join(''));
+});
+
+test('beta4 third candidate stays in review until saved and can restore manual edits',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await click(page,'开启自动拟答');
+  await page.evaluate(()=>speak({additionalText:' 请被告说明是否已支付三元？ '}));
+  const review=page.getByText('待核 · 数字不一致',{exact:true});
+  await review.waitFor();
+  assert.equal(await page.getByText(/候选三/).count(),0);
+  await review.click();
+  const field=page.getByLabel('核对发言文字');
+  await field.fill('人工修订草稿');
+  const pick=label=>page.getByRole('button',{name:new RegExp('^候选'+label)}).click();
+  for (const [label,amount] of [['三','三元'],['二','九元'],['一','六元']]) {
+    await pick(label);
+    assert.equal(await field.inputValue(),'请被告说明是否已支付'+amount+'？');
+  }
+  await click(page,'恢复手改文字');
+  assert.equal(await field.inputValue(),'人工修订草稿');
+  await pick('三');
+  const pending=(await read(page,h))[0].lines[0];
+  assert.ok(pending.text.includes('六元') && pending.additionalText.includes('三元') && pending.reviewReason);
+  assert.ok(await page.getByRole('button',{name:'立即拟答'}).isDisabled());
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  await page.getByRole('button',{name:'复制',exact:true}).click();
+  assert.doesNotMatch(await page.evaluate(()=>copied),/九元|三元|人工修订草稿/);
+  const chat=page.getByPlaceholder(/^结合当前庭审笔录/);
+  await chat.fill('核对模拟记录');
+  await chat.press('Enter');
+  await page.waitForFunction(()=>prompts.length===1);
+  assert.doesNotMatch(await page.evaluate(()=>prompts[0]),/六元|九元|三元|人工修订草稿/);
+  await click(page,'取消');
+  await review.click();
+  assert.equal(await field.inputValue(),'请被告说明是否已支付六元？');
+  await pick('三');
+  await click(page,'保存');
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines[0].text.includes('三元'),h);
+  const saved=(await read(page,h))[0].lines[0];
+  assert.ok(!saved.additionalText && !saved.alternativeText && !saved.reviewReason);
+  await page.getByRole('button',{name:'立即拟答'}).click();
+  await page.waitForFunction(()=>prompts.length===2);
+  assert.match(await page.evaluate(()=>prompts[1]),/三元/);
+  assert.doesNotMatch(await page.evaluate(()=>prompts[1]),/六元|九元/);
+});
+
+test('beta4 verified voice continuation keeps reviewed phrases in one paragraph without treating them as confirmed',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await click(page,'开启自动拟答');
+  await page.evaluate(()=>{
+    window.phrase=(text,extra={})=>speak({text,clusterId:'verified-1',speakerLabel:'证人甲',speakerRole:'other',
+      reviewReason:null,alternativeText:null,time:'11:02:03',...extra});
+    phrase('我当时在场，收到了第一份合同。');
+    phrase('之后还收到第二份。',{reviewReason:'发言人待核',voiceContinuation:true});
+    phrase('我把它交给了财务。');
+    phrase('我并未签收。',{reviewReason:'否定表述不一致'});
+    phrase('当时我也在核对金额。');
+    phrase('三十万',{shortSpeech:true,voiceContinuation:true,reviewReason:'发言人待核',replayId:'check-1',replayRemainingMs:25000});
+    phrase('没付。',{shortSpeech:true,voiceContinuation:true,replayId:'check-2',replayRemainingMs:25000});
+  });
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===7,h);
+  const rows=(await read(page,h))[0].lines;
+  assert.ok(rows.every(row=>row.speaker==='证人甲：' && row.clusterId==='verified-1'));
+  assert.ok(rows.slice(-2).every(row=>row.voiceContinuation && row.shortSpeechPending));
+  const header=page.getByText('证人甲：',{exact:true});
+  assert.equal(await header.count(),1);
+  const pick=page.getByLabel('选择本段发言');
+  await pick.waitFor();
+  assert.equal(await pick.locator('option').count(),7);
+  const answer=page.getByRole('button',{name:'立即拟答',exact:true});
+  assert.equal(await answer.count(),1);
+  await page.getByRole('button',{name:'复制',exact:true}).click();
+  const copied=await page.evaluate(()=>window.copied);
+  assert.equal(copied.split('\n').length,1);
+  assert.match(copied,/【短句待核】三十万.*【短句待核】没付/);
+  assert.doesNotMatch(copied,/身份待核|发言人待核/);
+  const chat=page.getByPlaceholder(/^结合当前庭审笔录/);
+  await chat.fill('核对这段模拟发言');
+  await chat.press('Enter');
+  await page.waitForFunction(()=>prompts.length===1);
+  assert.doesNotMatch(await page.evaluate(()=>prompts[0]),/第二份|并未签收|三十万|没付/);
+  await page.getByText('三十万',{exact:true}).click();
+  assert.ok(await answer.isDisabled());
+  await click(page,'回听');
+  await page.waitForFunction(()=>window.request?.args.replayId==='check-1');
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await click(page,'取消');
+  await page.evaluate(()=>{document.documentElement.dataset.theme='dark';phrase('当时就在财务室里。');});
+  await page.getByText('当时就在财务室里。',{exact:true}).waitFor();
+  assert.equal(await header.count(),1);
+  await page.getByText('没付。',{exact:true}).click();
+  assert.ok(await answer.isDisabled());
+  await click(page,'回听');
+  await page.waitForFunction(()=>window.request?.args.replayId==='check-2');
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await page.getByLabel('核对发言文字').fill('尚未付款。');
+  await click(page,'保存');
+  await page.waitForFunction(key=>localStorage[key].includes('尚未付款。'),h);
+  assert.equal(await header.count(),1);
+  assert.ok(await pick.evaluate(el=>el.closest('section').scrollWidth<=el.closest('section').clientWidth));
+  await page.evaluate(()=>phrase('不明发言',{shortSpeech:true}));
+  await page.getByText('身份待核：',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>prompts.length),1);
+});
+
+test('beta4 a compact unassigned filler has its own speaker, time, replay and correction',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    speak({text:'请被告说明付款情况。',time:'10:15:01',reviewReason:null,alternativeText:null});
+    speak({text:'嗯。',time:'10:15:05',shortSpeech:true,reviewReason:null,alternativeText:null,
+      clusterId:'unbound-1',speakerLabel:'身份待核',speakerRole:'other',replayId:'interjection',replayRemainingMs:25000});
+  });
+  const brief=page.getByRole('group',{name:'独立短句，身份待核'});
+  await brief.waitFor();
+  assert.ok((await brief.boundingBox()).height<34);
+  await page.getByRole('button',{name:'复制',exact:true}).click();
+  assert.equal((await page.evaluate(()=>copied.split('\n')))[1],'- [10:15:05] **身份待核：**【短句待核】嗯。');
+  await brief.getByRole('button',{name:'回听'}).click();
+  await page.waitForFunction(()=>request.args.replayId==='interjection');
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await brief.getByText('嗯。',{exact:true}).click();
+  const edit=page.getByLabel('核对发言文字');
+  await edit.fill('嗯。已人工核对。');
+  await edit.press('Enter');
+  await page.waitForFunction(key=>localStorage[key].includes('已人工核对'),h);
+  const rows=(await read(page,h))[0].lines;
+  assert.equal(rows.length,2);
+  assert.equal(rows[1].speaker,'身份待核：');
+  assert.notEqual(rows[0].clusterId,rows[1].clusterId);
+  assert.equal(rows[1].role,'other');
+});
+
+test('beta4 voice backfill uses only native unbound ids and never replays earlier AI prompts',async t=>{
+  const page=await betaMicFixture(t);
+  await page.getByTitle('录音选项').click();
+  await page.getByRole('checkbox',{name:'主动提醒',exact:true}).check();
+  await click(page,'开启自动拟答');
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    window.unbound=(id,text,extra={})=>speak({text,clusterId:'unbound-'+id,speakerLabel:'身份待核',speakerRole:'other',
+      time:'10:10:01',reviewReason:'发言人待核',alternativeText:null,replayId:'clip-'+id,replayRemainingMs:29000,...extra});
+    unbound('a','请被告说明付款情况。');
+    unbound('b','在',{shortSpeech:true,reviewReason:'同音字待核',alternativeText:'再'});
+  });
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===2,h);
+  const original=(await read(page,h))[0].lines;
+  assert.deepEqual(original.map(line=>line.clusterId),['unbound-a','unbound-b']);
+  await page.evaluate(()=>speak({text:'我已提交了合同。',time:'10:10:04',speakerLabel:'我方',speakerRole:'ours',
+    clusterId:'ours-vp',reviewReason:'数字不一致',backfillClusters:['unbound-a','unbound-b']}));
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===3,h);
+  const recovered=(await read(page,h))[0].lines;
+  assert.deepEqual(recovered.map(line=>line.id).slice(0,2),original.map(line=>line.id));
+  assert.ok(recovered.every(line=>line.speaker==='我方：' && line.role==='ours' && line.clusterId==='ours-vp'));
+  assert.ok(!recovered[0].reviewReason && recovered[1].shortSpeechPending && recovered[1].reviewReason==='同音字待核');
+  assert.equal(await page.getByText('我方：',{exact:true}).count(),1);
+  await page.getByText('在',{exact:true}).click();
+  await page.getByRole('button',{name:/候选二/}).waitFor();
+  await page.getByRole('button',{name:'回听',exact:true}).last().click();
+  await page.waitForFunction(()=>window.request?.args.replayId==='clip-b');
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await click(page,'取消');
+  assert.equal(await page.evaluate(()=>prompts.length || commands.includes('hearing_alert_sources')),false);
+  await page.evaluate(()=>unbound('manual','证人此前陈述。'));
+  await page.getByText('身份待核：',{exact:true}).click();
+  await page.getByPlaceholder('输入身份或保留 说话人 1').fill('手动证人');
+  await click(page,'仅改此条');
+  await page.evaluate(()=>{
+    unbound('not-listed','另一人发言。');
+    speak({text:'确认片段。',speakerLabel:'我方',speakerRole:'ours',clusterId:'ours-vp',
+      reviewReason:null,alternativeText:null,backfillClusters:['unbound-manual']});
+  });
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===6,h);
+  const rows=(await read(page,h))[0].lines;
+  assert.equal(rows[3].speaker,'手动证人：');
+  assert.equal(rows[4].speaker,'身份待核：');
+  await click(page,'停止录音');
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>speak({text:'下一次录音。',clusterId:'ours-vp',speakerRole:'ours',speakerLabel:'我方',
+    reviewReason:null,alternativeText:null,backfillClusters:['unbound-not-listed']}));
+  await page.waitForFunction(key=>localStorage[key].includes('下一次录音。'),h);
+  assert.equal((await read(page,h))[0].lines[4].speaker,'身份待核：');
+});
+
+test('beta4 single speaker locally binds only one recording and leaves overlaps separate',async t=>{
+  const page=await betaMicFixture(t);
+  const menu=page.getByTitle('录音选项');
+  const option=page.getByRole('checkbox',{name:'单人连续发言',exact:true});
+  await menu.click();
+  assert.equal(await option.isChecked(),false);
+  await option.check();
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await menu.click();
+  assert.ok(await option.isChecked() && await option.isDisabled());
+  await menu.click();
+  await page.evaluate(()=>{
+    window.sayOne=(text,extra={})=>speak({text,clusterId:'ours-vp',speakerLabel:'我方',speakerRole:'ours',
+      reviewReason:null,alternativeText:null,...extra});
+    sayOne('单人模拟开头。');
+    sayOne('在',{speakerLabel:'身份待核',clusterId:'unbound-1',shortSpeech:true,replayId:'solo-clip',replayRemainingMs:27000});
+    sayOne('不',{clusterId:'another',shortSpeech:true});
+    sayOne('连续发言后半段。',{clusterId:'unexpected',speakerRole:'judge',speakerLabel:'审判长'});
+  });
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===4,h);
+  const first=(await read(page,h))[0].lines;
+  assert.ok(first.every(line=>line.speaker==='发言人：' && line.role==='other' && line.clusterId===first[0].clusterId));
+  assert.equal(await page.getByText('发言人：',{exact:true}).count(),1);
+  await page.getByText('在',{exact:true}).click();
+  await click(page,'回听');
+  await page.waitForFunction(()=>window.request?.args.replayId==='solo-clip');
+  await page.evaluate(()=>request.resolve('UklGRg=='));
+  await click(page,'取消');
+  await page.getByText('发言人：',{exact:true}).click();
+  await page.getByPlaceholder('输入身份或保留 说话人 1').fill('独自陈述人');
+  await click(page,'全篇同步');
+  await page.evaluate(()=>{
+    sayOne('改名后继续发言。');
+    sayOne('混合发言。',{reviewReason:'多人同时发言'});
+    sayOne('〔未识别出文字〕',{reviewReason:'请补录原话'});
+    sayOne('再次单人陈述。');
+  });
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===8,h);
+  const rows=(await read(page,h))[0].lines;
+  assert.equal(rows[4].speaker,'独自陈述人：');
+  assert.equal(rows[7].speaker,'独自陈述人：');
+  assert.ok(rows.slice(5,7).every(line=>!line.singleSpeaker && line.speaker==='身份待核：'));
+  assert.equal(await page.evaluate(()=>commands.includes('relabel_hearing_cluster')),false);
+  await click(page,'停止录音');
+  await menu.click();
+  assert.equal(await option.isChecked(),false);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>sayOne('恢复自动分人。'));
+  await page.waitForFunction(key=>localStorage[key].includes('恢复自动分人。'),h);
+  assert.equal((await read(page,h))[0].lines.at(-1).speaker,'我方：');
+});
+
+test('beta4 speaker presets distinguish identity-only review from disputed words',async t=>{
+  const unknown={speaker:'身份待核：',role:'other',recordingId:'fixture-recording',time:'09:01:00'};
+  const lines=[
+    {...unknown,id:'opening',clusterId:'unbound-opening',text:'现补充说明。',reviewReason:'发言人待核'},
+    {...unknown,id:'amount',clusterId:'unbound-amount',text:'金额三元。',reviewReason:'数字不一致',
+      alternativeText:'金额四元。',additionalText:'金额五元。'},
+    {...unknown,id:'short',clusterId:'unbound-short',text:'未付。',reviewReason:'发言人待核',shortSpeechPending:true},
+  ];
+  const page=await open(t,{[h]:[{...session,lines}]});
+  await page.setViewportSize({width:1024,height:680});
+  await click(page,'庭审辅助');
+  const correct=async(index,label,role)=>{
+    await page.getByText('身份待核：',{exact:true}).first().click();
+    await page.getByRole('button',{name:label,exact:true}).click();
+    await click(page,'仅改此条');
+    await page.waitForFunction(([key,i,expected])=>JSON.parse(localStorage[key])[0].lines[i].speaker===expected,
+      [h,index,label+'：']);
+    const row=(await read(page,h))[0].lines[index];
+    assert.equal(row.role,role);
+    assert.equal(row.matchReason,'人工更正');
+    assert.equal(row.text,lines[index].text);
+    return row;
+  };
+  const opening=await correct(0,'我方代理人','ours');
+  assert.ok(!opening.reviewReason && !opening.shortSpeechPending);
+  assert.equal(await page.getByText('身份待核：',{exact:true}).count(),2);
+  const amount=await correct(1,'对方代理人','opposing');
+  assert.equal(amount.reviewReason,lines[1].reviewReason);
+  assert.equal(amount.alternativeText,lines[1].alternativeText);
+  assert.equal(amount.additionalText,lines[1].additionalText);
+  const short=await correct(2,'我方代理人','ours');
+  assert.ok(short.shortSpeechPending);
+  assert.equal(await page.getByRole('button',{name:'立即拟答',disabled:true}).count(),2);
+  assert.equal(await page.getByRole('button',{name:'立即拟答',disabled:false}).count(),1);
+  await page.reload();
+  await page.getByTitle('手动编辑案件基本信息').waitFor();
+  await click(page,'庭审辅助');
+  await page.getByText('对方代理人：',{exact:true}).waitFor();
+  const saved=(await read(page,h))[0].lines;
+  assert.deepEqual(saved.map(row=>row.role),['ours','opposing','ours']);
+  assert.ok(!saved[0].reviewReason && saved[1].reviewReason==='数字不一致' && saved[2].shortSpeechPending);
+});
+
+for(const {name,stage,role,caseNumber,court,labels,inline,sidebar} of [
+  {name:'civil trial',stage:'一审',role:'我方为被告',caseNumber:'（2026）测试民初11号',
+    labels:['原告','被告'],inline:['原告','opposing'],sidebar:['被告','ours']},
+  {name:'civil appeal',stage:'二审',role:'我方为被上诉人（原审原告）',caseNumber:'（2026）测试民终12号',
+    labels:['上诉人','被上诉人'],inline:['被上诉人','ours'],sidebar:['上诉人','opposing']},
+  {name:'criminal trial',stage:'刑事一审',role:'我方为被告人',
+    labels:['公诉人','辩护人','被告人'],inline:['辩护人','ours'],sidebar:['被告人','ours']},
+  {name:'commercial arbitration',stage:'商事仲裁',role:'我方为被申请人',
+    labels:['首席仲裁员','仲裁秘书'],inline:['首席仲裁员','judge'],sidebar:['仲裁秘书','other']},
+  {name:'labor arbitration',stage:'劳动仲裁',role:'我方为劳动者',
+    labels:['劳动者','用人单位','书记员'],inline:['劳动者','ours'],sidebar:['用人单位','opposing']},
+  {name:'criminal number with generic stage',stage:'一审',role:'我方代理人',caseNumber:'（2026）测试刑初123号',
+    labels:['公诉人','辩护人','被告人'],inline:['我方代理人','ours'],sidebar:['对方代理人','opposing']},
+  {name:'labor commission with generic stage',stage:'仲裁',role:'我方为申请人',court:'示例劳动人事争议仲裁委员会',
+    labels:['劳动者','用人单位','书记员'],inline:['书记员','other'],sidebar:['我方代理人','ours']},
+]){
+  test('beta4 speaker presets in transcript and sidebar: '+name,async t=>{
+    const proc={...first,stage,role,caseNumber:caseNumber||'',court:court||''};
+    const row={id:'voice',speaker:'说话人 1：',role:'other',clusterId:'fixture-voice',
+      text:'本条用于模拟身份更正。',time:'10:06:08',recordingId:'fixture-recording'};
+    const page=await open(t,{[p]:[proc],[a]:proc.id,[h]:[{...session,lines:[row]}]});
+    await page.setViewportSize({width:1024,height:680});
+    await click(page,'庭审辅助');
+    const checkMenu=async(input,[selected,expectedRole],save)=>{
+      for(const label of [...new Set(['我方代理人','对方代理人',...labels,selected])]){
+        await page.getByRole('button',{name:label,exact:true}).click();
+        assert.equal(await input.inputValue(),label,name+' '+label);
+      }
+      await page.getByRole('button',{name:selected,exact:true}).click();
+      await page.getByRole('button',{name:save,exact:true}).click();
+      await page.waitForFunction(([key,label])=>JSON.parse(localStorage[key])[0].lines[0].speaker===label,[h,selected+'：']);
+      const saved=(await read(page,h))[0].lines[0];
+      assert.equal(saved.role,expectedRole,name+' '+selected);
+      assert.equal(saved.clusterId,row.clusterId);
+      assert.equal(saved.text,row.text);
+    };
+    await page.getByText('说话人 1：',{exact:true}).click();
+    await checkMenu(page.getByPlaceholder('输入身份或保留 说话人 1'),inline,'全篇同步');
+    await page.getByRole('button',{name:/说话人.*1/}).last().click();
+    await click(page,'改身份');
+    const input=page.getByRole('button',{name:'确定',exact:true}).locator('..').getByRole('textbox');
+    await checkMenu(input,sidebar,'确定');
+  });
+}
+
+test('beta4 speaker presets share manual profile overrides only within the current hearing',async t=>{
+  const key=h.replace(first.id,second.id);
+  const sessions=['模拟甲场','模拟乙场'].map((title,index)=>({
+    ...session,id:'preset-'+index,title,
+    lines:[{id:'part-'+index,clusterId:'fixture-'+index,role:'other',speaker:'说话人 '+(index+1)+'：',
+      time:'10:05:01',text:'模拟材料未改动。'}]
+  }));
+  const page=await open(t,{[a]:second.id,[key]:sessions});
+  await page.setViewportSize({width:1024,height:680});
+  await click(page,'庭审辅助');
+  const type=page.getByLabel('身份建议类型',{exact:true});
+  const choice=label=>page.getByRole('button',{name:label,exact:true});
+  const confirmAuto=async()=>{
+    await type.waitFor();
+    assert.equal(await type.inputValue(),'');
+    assert.equal(await type.locator('option:checked').textContent(),'自动 · 民事二审');
+    await choice('被上诉人').waitFor();
+    assert.equal(await choice('劳动者').count(),0);
+    assert.equal(await choice('仲裁秘书').count(),0);
+  };
+  await click(page,'说话人 1：');
+  await confirmAuto();
+  await type.selectOption('commercial');
+  await choice('仲裁秘书').waitFor();
+  assert.equal(await choice('被上诉人').count(),0);
+  await page.keyboard.press('Escape');
+  await type.waitFor({state:'hidden'});
+  await page.getByRole('button',{name:/说话人.*1/}).last().click();
+  await click(page,'改身份');
+  assert.equal(await type.inputValue(),'commercial');
+  await choice('首席仲裁员').waitFor();
+  await type.selectOption('labor');
+  await choice('劳动者').waitFor();
+  assert.equal(await choice('仲裁秘书').count(),0);
+  await click(page,'模拟乙场');
+  await click(page,'说话人 2：');
+  await confirmAuto();
+  await type.selectOption('criminalAppeal');
+  await choice('检察员').waitFor();
+  await choice('上诉人（原审被告人）').waitFor();
+  await click(page,'模拟甲场');
+  await click(page,'说话人 1：');
+  assert.equal(await type.inputValue(),'labor');
+  await choice('用人单位').waitFor();
+  await type.selectOption('');
+  await confirmAuto();
+  assert.deepEqual(await read(page,key),sessions);
+  assert.deepEqual(await read(page,p),[first,second]);
+});
+
+test('beta4 candidate sources follow their original slots, never enter prompts and clear after confirmation',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await click(page,'开启自动拟答');
+  await page.evaluate(()=>speak({additionalText:'请被告说明是否已支付三元？',
+    candidateSources:['实时字幕、Whisper','','SenseVoice']}));
+  const review=page.getByText('待核 · 数字不一致',{exact:true});
+  await review.waitFor();
+  assert.equal(await page.getByText('SenseVoice',{exact:true}).count(),0);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  await review.click();
+  const candidate=name=>page.getByRole('button',{name:new RegExp('^候选'+name)});
+  await candidate('一').getByText('实时字幕、Whisper',{exact:true}).waitFor();
+  await candidate('三').getByText('SenseVoice',{exact:true}).waitFor();
+  assert.doesNotMatch(await candidate('二').innerText(),/SenseVoice|Whisper/);
+  await candidate('三').click();
+  await page.getByRole('button',{name:'复制',exact:true}).click();
+  assert.doesNotMatch(await page.evaluate(()=>copied),/SenseVoice|Whisper|三元|九元/);
+  const chat=page.getByPlaceholder(/^结合当前庭审笔录/);
+  await chat.fill('请核对这段发言');
+  await chat.press('Enter');
+  await page.waitForFunction(()=>prompts.length===1);
+  assert.doesNotMatch(await page.evaluate(()=>prompts[0]),/SenseVoice|Whisper|三元|六元|九元/);
+  await click(page,'保存');
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines[0].text.includes('三元'),h);
+  const confirmed=(await read(page,h))[0].lines[0];
+  assert.ok(!confirmed.candidateSources && !confirmed.alternativeText && !confirmed.additionalText && !confirmed.reviewReason);
+  assert.equal(await page.evaluate(()=>prompts.length),1);
+  await page.evaluate(()=>speak({text:'普通发言。',clusterId:'plain',reviewReason:null,alternativeText:null,
+    candidateSources:['不可显示的来源','','']}));
+  await page.waitForFunction(key=>localStorage[key].includes('普通发言。'),h);
+  assert.doesNotMatch(await page.evaluate(key=>localStorage[key],h),/不可显示的来源|SenseVoice|Whisper/);
+});
+
+test('beta4 hearing profile follows live user overrides and preserves manually named speakers',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    window.bench=(clusterId,text,extra={})=>speak({clusterId,text,speakerLabel:'审判长 / 法官',
+      reviewReason:null,alternativeText:null,...extra});
+    bench('first','请被告说明此前情况。');
+  });
+  await page.getByText('审判长：',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  await click(page,'开启自动拟答');
+  await page.evaluate(()=>{
+    bench('criminal','请被告人说明情况？');
+    bench('civil','请被告说明货款。');
+  });
+  await page.waitForFunction(()=>prompts.length===1);
+  assert.match(await page.evaluate(()=>prompts[0]),/请被告说明货款/);
+  await page.getByText('审判长：',{exact:true}).first().click();
+  await page.getByLabel('身份建议类型',{exact:true}).selectOption('commercial');
+  await page.getByPlaceholder('输入身份或保留 说话人 1').fill('人工确认的主持人');
+  await click(page,'全篇同步');
+  await page.getByText('人工确认的主持人：',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    bench('arbitration','请被告说明本案事实。',{relabelCluster:['first','审判长 / 法官','judge']});
+    bench('other','请仲裁秘书确认记录。');
+    bench('manual','手动标注。',{speakerLabel:'审判长',matchReason:'人工更正'});
+  });
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===6,h);
+  const rows=(await read(page,h))[0].lines;
+  assert.deepEqual(rows.map(row=>row.speaker),['人工确认的主持人：','审判长：','审判长：','仲裁员：','仲裁员：','审判长：']);
+  assert.equal(await page.evaluate(()=>prompts.length),1);
+});
+
+test('beta4 hearing profile covers imported labels without automatic requests',async t=>{
+  const page=await open(t,{[p]:[{...first,stage:'劳动仲裁',role:'劳动者'}],
+    clearfolio_demo_cfg_v1:{initialized:true,aiEngine:'api',aiBaseUrl:'http://127.0.0.1:11434/v1',
+      aiModel:'mock',autoAnalyzeCase:false,autoOcr:false}});
+  await page.evaluate(async()=>{
+    const {backend}=await import('/src/lib/backend.ts');
+    window.requests=[];
+    backend.runPiQuery=async req=>{requests.push(req.query);return {verifiedText:'虚构回复',cites:[]}};
+    backend.getHearingEngineStatus=async()=>({activeModelId:'fixture'});
+    backend.pickAudioFile=async()=>'/mock/simulated.wav';
+    backend.transcribeImportedAudio=async()=>[
+      {speakerRole:'other',speakerLabel:'说话人 7',clusterId:'c1',text:'模拟指令。',time:'09:00:00'},
+      {speakerRole:'judge',speakerLabel:'审判长 / 法官',clusterId:'c1',text:'请劳动者陈述。',time:'09:00:02',
+        relabelCluster:['c1','审判长 / 法官','judge']},
+      {speakerRole:'judge',speakerLabel:'模拟主持人',clusterId:'c2',text:'请劳动者回答。',time:'09:00:04',matchReason:'人工更正'}
+    ];
+  });
+  await click(page,'庭审辅助');
+  await click(page,'开启自动拟答');
+  await click(page,'导入录音转写');
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===4,h);
+  assert.deepEqual((await read(page,h))[0].lines.map(row=>row.speaker),['审判长：','仲裁员：','仲裁员：','模拟主持人：']);
+  assert.equal(await page.evaluate(()=>requests.length),0);
+  const note=page.getByPlaceholder(/^也可手工补充/);
+  await note.fill('请用人单位说明付款情况。');
+  await note.press('Enter');
+  await note.fill('请劳动者说明工资情况。');
+  await note.press('Enter');
+  await page.waitForFunction(()=>requests.length===1);
+  assert.match(await page.evaluate(()=>requests[0]),/劳动者说明工资/);
+});
+
+async function betaRetryFixture(t) {
+  const page=await betaMicFixture(t);
+  await page.evaluate(()=>{
+    const bridge=window.__TAURI_INTERNALS__;
+    const invoke=bridge.invoke;
+    window.retries=[];
+    bridge.invoke=(cmd,args)=>cmd==='retry_hearing_clip'
+      ? new Promise((resolve,reject)=>retries.push({args,resolve,reject}))
+      : invoke(cmd,args);
+    window.retryTurn=(id,ms=1800)=>speak({text:'模拟原句'+id,reviewReason:'模拟分歧'+id,
+      clusterId:'voice-'+id,alternativeText:null,replayId:'clip-'+id,replayRemainingMs:30000,recognitionDelayMs:ms});
+  });
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await click(page,'开启自动拟答');
+  const button=name=>page.getByRole('button',{name,exact:true});
+  const retry=button('重新识别');
+  const field=page.getByLabel('核对发言文字');
+  const start=async(id,index)=>{
+    await click(page,'待核 · 模拟分歧'+id);
+    await field.waitFor();
+    assert.equal(await page.evaluate(()=>retries.length),index);
+    await retry.click();
+    await page.waitForFunction(i=>!!retries[i],index);
+    assert.ok(await button('正在重新识别…').isDisabled());
+    const bound=await page.evaluate(i=>{
+      const args=retries[i].args;
+      return ['taskId','caseId','proceedingId','sessionId'].every(k=>args[k]===owner[k]) && args.replayId;
+    },index);
+    assert.equal(bound,'clip-'+id);
+  };
+  const finish=(index,text)=>page.evaluate(async([i,result])=>{
+    retries[i].resolve(result);
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+  },[index,text]);
+  return {page,button,retry,field,start,finish};
+}
+
+test('beta4 clip retry is explicit, displays latency and requires a separate draft and save action',async t=>{
+  const {page,button,retry,field,start,finish}=await betaRetryFixture(t);
+  assert.equal(await page.getByText(/^上段转写/).count(),0);
+  await page.evaluate(()=>retryTurn('甲',2468));
+  await page.getByText('上段转写 2.5 秒',{exact:true}).waitFor();
+  assert.equal(await retry.count(),0);
+  await start('甲',0);
+  await field.fill('等待期间的手改草稿');
+  await finish(0,'  请被告说明重识别内容。  ');
+  await page.getByText('本机重识别 · 待核',{exact:true}).waitFor();
+  assert.equal(await field.inputValue(),'等待期间的手改草稿');
+  await button('填入草稿').click();
+  assert.equal(await field.inputValue(),'请被告说明重识别内容。');
+  await button('恢复原草稿').click();
+  assert.equal(await field.inputValue(),'等待期间的手改草稿');
+  await button('填入草稿').click();
+  await button('复制').click();
+  assert.match(await page.evaluate(()=>copied),/【待核 · 模拟分歧甲】模拟原句甲/);
+  assert.doesNotMatch(await page.evaluate(()=>copied+JSON.stringify(localStorage)),/重识别内容|手改草稿|clip-甲/);
+  assert.ok(await button('立即拟答').isDisabled());
+  assert.equal(await page.evaluate(()=>prompts.length+plays),0);
+  const chat=page.getByPlaceholder(/^结合当前庭审笔录/);
+  await chat.fill('核对测试笔录');
+  await chat.press('Enter');
+  await page.waitForFunction(()=>prompts.length===1);
+  assert.doesNotMatch(await page.evaluate(()=>prompts[0]),/模拟原句甲|重识别内容|手改草稿/);
+  await button('保存').click();
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines[0].text==='请被告说明重识别内容。',h);
+  assert.ok(!(await read(page,h))[0].lines[0].reviewReason);
+  assert.equal(await page.evaluate(()=>prompts.length),1);
+  await page.getByTitle('修改本条识别文字').click();
+  assert.equal(await retry.count(),0);
+  await button('取消').click();
+  await button('停止录音').click();
+  await page.getByText(/^上段转写/).waitFor({state:'hidden'});
+});
+
+test('beta4 clip retry discards late replies on editor change, clip expiry and recording stop',async t=>{
+  const {page,button,retry,field,start,finish}=await betaRetryFixture(t);
+  await page.clock.install();
+  await page.evaluate(()=>{retryTurn('甲',1400);retryTurn('乙',3600)});
+  await page.getByText('上段转写 3.6 秒',{exact:true}).waitFor();
+  await start('甲',0);
+  await start('乙',1);
+  const assertNoLeak=async draft=>{
+    assert.equal(await field.inputValue(),draft);
+    assert.equal(await button('填入草稿').count(),0);
+    assert.doesNotMatch(await page.evaluate(()=>document.body.innerText+JSON.stringify(localStorage)),/迟到结果|clip-[甲乙丙丁]/);
+    assert.equal(await page.evaluate(()=>prompts.length+plays),0);
+  };
+  await finish(0,'甲段迟到结果');
+  await assertNoLeak('模拟原句乙');
+  assert.ok(await button('正在重新识别…').isDisabled());
+  await page.clock.fastForward(31000);
+  await button('正在重新识别…').waitFor({state:'hidden'});
+  await finish(1,'过期迟到结果');
+  await assertNoLeak('模拟原句乙');
+  assert.equal(await retry.count(),0);
+  await button('取消').click();
+  await page.evaluate(()=>retryTurn('丙'));
+  await start('丙',2);
+  await button('停止录音').click();
+  await page.getByRole('button',{name:'录音',exact:true}).waitFor();
+  assert.equal(await retry.count(),0);
+  await button('录音').click();
+  await button('停止录音').waitFor();
+  assert.equal(await page.getByText(/^上段转写/).count(),0);
+  await page.evaluate(()=>retryTurn('丁'));
+  await start('丁',3);
+  await finish(2,'停录后迟到结果');
+  await assertNoLeak('模拟原句丁');
+  await finish(3,'当前片段的新结果');
+  await button('填入草稿').click();
+  assert.equal(await field.inputValue(),'当前片段的新结果');
+  await button('取消').click();
+  assert.deepEqual((await read(page,h))[0].lines.map(row=>row.text),['模拟原句甲','模拟原句乙','模拟原句丙','模拟原句丁']);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+});
+
+test('beta4 continued speaker can be traced to the earlier statement without splitting the paragraph',async t=>{
+  const page=await betaMicFixture(t);
+  await page.getByTitle('录音选项').click();
+  await page.getByRole('checkbox',{name:'主动提醒',exact:true}).check();
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{
+    window.tell=(text,time)=>speak({text,time,reviewReason:null,alternativeText:null,
+      clusterId:'speaker-A',speakerRole:'opposing',speakerLabel:'对方代理人'});
+    tell('我方没有收到30万元。','10:01:00');
+  });
+  await page.waitForFunction(()=>window.lookup==='我方没有收到30万元。');
+  await page.evaluate(()=>tell('说明一下，我们已经收到三十万元货款。','10:01:08'));
+  const panel=page.getByRole('region',{name:'本场主动提醒'});
+  await panel.getByText('同一发言人的表述可能有变化',{exact:true}).waitFor();
+  const jump=panel.getByRole('button',{name:/定位前文 · 10:01:00/});
+  assert.match(await jump.innerText(),/没有收到30万元/);
+  await jump.click();
+  assert.equal(await page.getByText('对方代理人：',{exact:true}).count(),1);
+  assert.match(await page.evaluate(()=>document.activeElement.innerText),/没有收到30万元/);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  await click(page,'停止录音');
+});
+
+test('beta4 local alert scheduling preempts obsolete inference and rejects late or expired results',async t=>{
+  const page=await betaMicFixture(t);
+  await page.clock.install();
+  await page.evaluate(()=>{
+    window.decode=[]; window.lookupJobs=[]; window.cancelled=[];
+    const invoke=window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke=(cmd,args)=>{
+      if(cmd==='start_hearing_alerts') return Promise.resolve({ready:true,status:'模拟本机已就绪'});
+      if(cmd==='hearing_alert_sources') return new Promise(resolve=>lookupJobs.push({args,resolve}));
+      if(cmd==='infer_hearing_alert') return new Promise(resolve=>decode.push({args,resolve}));
+      if(cmd==='stop_hearing_alerts' && args.requestId){ cancelled.push(args.requestId); return Promise.resolve(); }
+      return invoke(cmd,args);
+    };
+    window.emitAdvice=(id,judge=false)=>speak({clusterId:'cluster-'+id,
+      speakerRole:judge?'judge':'opposing',speakerLabel:judge?'审判长':'对方代理人',
+      text:judge?'请被告说明第'+id+'笔付款情况。':'我收到了第'+id+'笔款项。',reviewReason:null,alternativeText:null});
+    window.suggestion=advice=>({advice,question:'模拟追问',statement:'请核实。'});
+  });
+  await page.getByTitle('录音选项').click();
+  await page.getByRole('checkbox',{name:'主动提醒',exact:true}).check();
+  await page.getByText('模拟本机已就绪').waitFor();
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>emitAdvice(1));
+  await page.waitForFunction(()=>lookupJobs.length===1);
+  await page.evaluate(()=>lookupJobs[0].resolve([]));
+  await page.waitForFunction(()=>decode.length===1);
+  await page.evaluate(()=>{emitAdvice(2);emitAdvice(3,true)});
+  await page.waitForFunction(()=>lookupJobs.length===3);
+  await page.evaluate(()=>lookupJobs.find(x=>x.args.text.includes('第2笔')).resolve([]));
+  assert.equal(await page.evaluate(()=>decode.length),1);
+  await page.evaluate(()=>lookupJobs.find(x=>x.args.text.includes('第3笔')).resolve([]));
+  await page.waitForFunction(()=>decode.length===2);
+  assert.equal(await page.evaluate(()=>cancelled[0]===decode[0].args.requestId),true);
+  assert.equal(await page.evaluate(()=>decode[1].args.request.role),'judge');
+  await page.evaluate(()=>{
+    decode[0].resolve(suggestion('被抢占的旧建议'));
+    decode[1].resolve(suggestion('优先处理的提问'));
+  });
+  await page.getByText('优先处理的提问').waitFor();
+  await page.waitForFunction(()=>decode.length===3);
+  await page.clock.fastForward(25000);
+  await page.waitForFunction(()=>cancelled.includes(decode[2].args.requestId));
+  await page.evaluate(()=>decode[2].resolve(suggestion('超时的旧建议')));
+  await page.getByText(/本机建议已超时/).waitFor();
+  assert.doesNotMatch(await page.locator('body').innerText(),/被抢占的旧建议|超时的旧建议/);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+});
+
+test('beta4 local alert scheduling recovers after two stalled lookups and ignores their late citations',async t=>{
+  const page=await betaMicFixture(t);
+  await page.clock.install();
+  await page.evaluate(()=>{
+    window.lookups=[]; window.requests=[];
+    const invoke=window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke=(cmd,args)=>{
+      if(cmd==='start_hearing_alerts') return Promise.resolve({ready:true,status:'模拟本机就绪'});
+      if(cmd==='hearing_alert_sources') return new Promise(resolve=>lookups.push(resolve));
+      if(cmd==='infer_hearing_alert'){
+        requests.push(args.request.text);
+        return Promise.resolve({advice:'有效的新提醒',question:'模拟新追问',statement:'请说明。'});
+      }
+      return invoke(cmd,args);
+    };
+    window.testTurn=i=>speak({text:'请被告说明第'+i+'项费用。',clusterId:'voice-'+i,reviewReason:null,alternativeText:null});
+  });
+  await page.getByTitle('录音选项').click();
+  await page.getByRole('checkbox',{name:'主动提醒'}).check();
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>{testTurn(1);testTurn(2)});
+  await page.waitForFunction(()=>lookups.length===2);
+  await page.clock.fastForward(5000);
+  await page.getByText(/本次检索超时/).waitFor();
+  await page.evaluate(()=>testTurn(3));
+  await page.waitForFunction(()=>lookups.length===3);
+  await page.evaluate(()=>{
+    lookups[2]([]);
+    for(const old of lookups.slice(0,2)) old([{fileName:'旧线索',snippet:'旧摘录',relPath:'旧线索',paraIndex:0}]);
+  });
+  await page.getByText('有效的新提醒').waitFor();
+  assert.deepEqual(await page.evaluate(()=>requests),['请被告说明第3项费用。']);
+  assert.doesNotMatch(await page.locator('body').textContent(),/旧摘录/);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+});
+
+async function betaOverlapReviewFixture(t) {
+  const {page,button,field}=await betaRetryFixture(t);
+  // Two tiny, distinct PCM WAVs. Audio is intercepted by betaMicFixture.
+  const tracks=[1200,-1200].map(value=>{
+    const b=Buffer.alloc(48);
+    b.write('RIFF'); b.writeUInt32LE(40,4); b.write('WAVEfmt ',8);
+    b.writeUInt32LE(16,16); b.writeUInt16LE(1,20); b.writeUInt16LE(1,22);
+    b.writeUInt32LE(16000,24); b.writeUInt32LE(32000,28);
+    b.writeUInt16LE(2,32); b.writeUInt16LE(16,34); b.write('data',36);
+    b.writeUInt32LE(4,40); b.writeInt16LE(value,44); b.writeInt16LE(-value,46);
+    return b.toString('base64');
+  });
+  await page.evaluate(()=>{
+    const bridge=window.__TAURI_INTERNALS__, invoke=bridge.invoke;
+    window.separations=[];
+    bridge.invoke=(cmd,args)=>cmd==='separate_hearing_clip'
+      ? new Promise(resolve=>separations.push({args,resolve}))
+      : invoke(cmd,args);
+    window.mixedTurn=(id,time)=>speak({
+      text:'模拟混合原话'+id, time, reviewReason:'多人同时发言',
+      speakerLabel:'多人待核', speakerRole:'other', clusterId:'unbound-mix-'+id,
+      replayId:'mix-clip-'+id, replayRemainingMs:30000, alternativeText:null
+    });
+    const Stub=window.Audio;
+    window.playedChannels=[];
+    window.Audio=class extends Stub {
+      constructor(src) { super(); this.src=src; }
+      play() { playedChannels.push(this.src); return super.play(); }
+    };
+  });
+  const split=button('分离两人');
+  const firstTrack=page.getByLabel('第一路文字',{exact:true});
+  const secondTrack=page.getByLabel('第二路文字',{exact:true});
+  const save=button('分别记入笔录');
+  const begin=async(id,time,index)=>{
+    await page.evaluate(([i,at])=>mixedTurn(i,at),[id,time]);
+    await page.waitForFunction(([key,text])=>JSON.parse(localStorage[key])[0].lines.some(line=>line.text===text),
+      [h,'模拟混合原话'+id]);
+    assert.equal(await split.count(),0);
+    await page.getByRole('button',{name:'待核 · 多人同时发言',exact:true}).last().click();
+    await field.waitFor();
+    assert.equal(await field.inputValue(),'模拟混合原话'+id);
+    assert.equal(await page.evaluate(()=>separations.length),index);
+    await split.click();
+    await page.waitForFunction(n=>separations.length===n,index+1);
+    assert.equal(await page.evaluate(i=>{
+      const args=separations[i].args;
+      return ['taskId','caseId','proceedingId','sessionId'].every(k=>args[k]===owner[k]) && args.replayId;
+    },index),'mix-clip-'+id);
+  };
+  const finish=async(index,texts)=>{
+    await page.evaluate(async({index,values})=>{
+      separations[index].resolve(values);
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())));
+    },{index,values:tracks.map((audio,i)=>({audio,text:texts[i]}))});
+  };
+  return {page,button,field,tracks,begin,finish,split,firstTrack,secondTrack,save};
+}
+
+test('beta4 overlapping speech needs an explicit preview and two reviewed texts before saving separate identities',async t=>{
+  const {page,button,field,tracks,begin,finish,split,firstTrack,secondTrack,save}=await betaOverlapReviewFixture(t);
+  await page.evaluate(()=>retryTurn('普通'));
+  await click(page,'待核 · 模拟分歧普通');
+  await field.waitFor();
+  assert.equal(await split.count(),0);
+  await button('取消').click();
+  await begin('甲','10:16:01',0);
+  const original=(await read(page,h))[0].lines;
+  await finish(0,['请被告说明模拟候选问题。','']);
+  await firstTrack.waitFor();
+  assert.equal(await firstTrack.inputValue(),'请被告说明模拟候选问题。');
+  assert.equal(await secondTrack.inputValue(),'');
+  assert.equal(page.viewportSize().width,1024);
+  for (const control of [firstTrack,secondTrack,button('回听第一路'),button('回听第二路'),save]) {
+    await control.scrollIntoViewIfNeeded();
+    assert.ok(await control.evaluate(el=>{
+      const r=el.getBoundingClientRect();
+      return r.width>0 && r.height>0 && r.left>=0 && r.right<=innerWidth &&
+        el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+    }),'each channel control must fit the narrow viewport and remain reachable');
+  }
+  assert.ok(await save.isDisabled());
+  assert.equal(await page.evaluate(()=>plays),0);
+  await button('回听第一路').click();
+  await page.waitForFunction(()=>playedChannels.length===1);
+  await button('回听第二路').click();
+  await page.waitForFunction(()=>playedChannels.length===2);
+  assert.deepEqual(await page.evaluate(()=>playedChannels.map(src=>src.split(',').pop())),tracks);
+  await secondTrack.fill('已核对的第二路答复。');
+  await firstTrack.fill('   ');
+  assert.ok(await save.isDisabled());
+  await firstTrack.fill('请被告说明核对后的问题。');
+  assert.ok(await save.isEnabled());
+  assert.deepEqual((await read(page,h))[0].lines,original);
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/模拟候选问题|已核对的第二路|核对后的问题|mix-clip-|UklGR/);
+  await save.click();
+  await page.waitForFunction(key=>JSON.parse(localStorage[key])[0].lines.length===3,h);
+  const [unchanged,...separated]=(await read(page,h))[0].lines;
+  assert.deepEqual(unchanged,original[0]);
+  assert.deepEqual(separated.map(x=>x.text),['请被告说明核对后的问题。','已核对的第二路答复。']);
+  assert.equal(separated[0].id,original[1].id);
+  assert.deepEqual(separated.map(x=>x.separatedTrack),[1,2]);
+  assert.ok(separated.every(x=>x.reviewReason==='发言人待核' && x.recordingId===original[1].recordingId));
+  assert.ok(separated.every(x=>x.time==='10:16:01' && x.speaker==='身份待核：' && x.role==='other'
+    && x.clusterId?.startsWith('unbound-') && x.originalMixedText==='模拟混合原话甲'));
+  assert.notEqual(separated[0].id,separated[1].id);
+  assert.notEqual(separated[0].clusterId,separated[1].clusterId);
+  assert.equal(await firstTrack.count(),0);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/模拟候选问题|mix-clip-|UklGR|audio\/wav/);
+  await click(page,'停止录音');
+});
+
+test('beta4 overlapping speech ignores expired separation and a delayed result after switching sessions',async t=>{
+  const {page,button,field,begin,finish,split,firstTrack,secondTrack,save}=await betaOverlapReviewFixture(t);
+  await page.clock.install();
+  const noLeak=async()=>{
+    assert.equal(await firstTrack.count()+await secondTrack.count()+await save.count(),0);
+    assert.equal(await page.evaluate(()=>prompts.length+plays),0);
+    assert.doesNotMatch(await page.evaluate(()=>document.body.innerText+
+      [...document.querySelectorAll('input,textarea')].map(x=>x.value).join(' ')+JSON.stringify(localStorage)),
+      /迟到的分离|mix-clip-|UklGR|audio\/wav/);
+  };
+  await begin('过期','10:17:01',0);
+  await page.clock.fastForward(31000);
+  await finish(0,['迟到的分离甲','迟到的分离乙']);
+  await noLeak();
+  assert.equal(await split.count(),0);
+  assert.equal(await field.inputValue(),'模拟混合原话过期');
+  await button('取消').click();
+  await begin('切场','10:17:34',1);
+  await click(page,'模拟二');
+  await page.waitForFunction(()=>stopped===owner.taskId);
+  await field.waitFor({state:'hidden'});
+  await finish(1,['迟到的分离丙','迟到的分离丁']);
+  await noLeak();
+  const sessions=await read(page,h);
+  assert.deepEqual(sessions[0].lines.map(x=>x.text),['模拟混合原话过期','模拟混合原话切场']);
+  assert.ok(sessions[0].lines.every(x=>x.reviewReason==='多人同时发言' && !x.originalMixedText));
+  assert.deepEqual(sessions[1].lines,[]);
+  await click(page,'模拟一');
+  await page.getByRole('button',{name:'待核 · 多人同时发言',exact:true}).nth(1).waitFor();
+  assert.match(await page.locator('body').innerText(),/模拟混合原话切场/);
+  await noLeak();
+});
+
+test('beta4 review list filters by issue and opens the precise editor without prompting AI',async t=>{
+  const page=await betaMicFixture(t);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await click(page,'开启自动拟答');
+  await page.evaluate(()=>{
+    for(let i=0;i<16;i++) speak({clusterId:'normal-'+i,speakerLabel:'证人',speakerRole:'other',
+      text:'模拟普通记录'+i,alternativeText:null,reviewReason:null});
+    window.entry=(id,text,reviewReason,extra={})=>speak({clusterId:'unbound-'+id,speakerLabel:'身份待核',
+      speakerRole:'other',text,reviewReason,time:'11:01:00',alternativeText:null,...extra});
+    entry('speaker','第一位模拟证人的开场说明。','发言人待核');
+    entry('brief','没付。','数字不一致',{shortSpeech:true,alternativeText:'已付。'});
+    entry('duo','模拟多人发言。','多人同时发言');
+    entry('gap','〔未识别出文字〕','请补录原话');
+    entry('word','我未收到该笔款项。','否定表述不一致',{clusterId:'reliable',speakerLabel:'证人甲'});
+  });
+  const toggle=page.getByRole('button',{name:'待核清单',exact:true});
+  const list=page.getByRole('region',{name:'本场待核清单'});
+  const filter=list.getByLabel('待核类型');
+  const search=list.getByLabel('搜索待核清单');
+  const text=page.getByLabel('核对发言文字');
+  const speaker=page.getByPlaceholder('输入身份或保留 说话人 1');
+  await toggle.waitFor();
+  assert.equal(await list.count(),0);
+  await page.waitForFunction(k=>JSON.parse(localStorage[k])[0].lines.length===21,h);
+  const before=await read(page,h);
+  await toggle.click();
+  assert.deepEqual(await filter.locator('option').allTextContents(),
+    ['全部待核（5）','身份（4）','短句（1）','多人重叠（1）','文字分歧（2）','补录（1）','其他文字（0）']);
+  await filter.selectOption('identity');
+  await list.getByRole('button',{name:/核对身份.*第一位/}).click();
+  await speaker.waitFor();
+  assert.ok(await speaker.evaluate(el=>el===document.activeElement && el.getBoundingClientRect().top>=0));
+  await speaker.fill('未保存的模拟身份');
+  await filter.selectOption('wording');
+  await list.getByRole('button',{name:/核对文字.*未收到/}).click();
+  assert.equal(await speaker.inputValue(),'未保存的模拟身份');
+  await speaker.press('Escape');
+  await search.fill('未收到');
+  assert.equal(await list.getByRole('button',{name:/核对文字/}).count(),1);
+  await list.getByRole('button',{name:/核对文字.*未收到/}).click();
+  assert.equal(await text.inputValue(),'我未收到该笔款项。');
+  await text.fill('模拟文字修改中');
+  await search.fill('');
+  await filter.selectOption('short');
+  await list.getByRole('button',{name:/核对文字.*没付/}).click();
+  assert.equal(await text.inputValue(),'模拟文字修改中');
+  await text.press('Escape');
+  await page.evaluate(()=>document.documentElement.dataset.theme='dark');
+  for(const [kind,expected] of [['short','没付。'],['overlap','模拟多人发言。'],['gap','']]){
+    await filter.selectOption(kind);
+    await list.getByRole('button',{name:/核对文字/}).click();
+    assert.equal(await text.inputValue(),expected);
+    assert.ok(await text.evaluate(el=>el===document.activeElement && el.getBoundingClientRect().bottom<=innerHeight));
+    await text.press('Escape');
+  }
+  assert.ok(await list.evaluate(el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().bottom<=innerHeight));
+  assert.deepEqual(await read(page,h),before);
+  assert.equal(await page.evaluate(()=>prompts.length+plays),0);
+  await filter.selectOption('identity');
+  await list.getByRole('button',{name:/核对身份.*第一位/}).click();
+  await speaker.fill('模拟证人甲');
+  await click(page,'仅改此条');
+  await page.waitForFunction(k=>JSON.parse(localStorage[k])[0].lines[16].speaker==='模拟证人甲：',h);
+  assert.equal(await filter.locator('option:checked').textContent(),'身份（3）');
+  assert.equal(await list.getByRole('button',{name:/第一位/}).count(),0);
+  await click(page,'模拟二');
+  await list.waitFor({state:'hidden'});
+  assert.equal(await toggle.count(),0);
+  await click(page,'模拟一');
+  await toggle.click();
+  assert.equal(await filter.inputValue(),'all');
+  assert.equal(await search.inputValue(),'');
+  await search.press('Escape');
+  await list.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(()=>prompts.length+plays),0);
+});
+
+async function localAdviceFixture(t,configured=false) {
+  const page=await betaMicFixture(t,configured);
+  await page.evaluate(()=>{
+    window.jobs=[]; window.sources=[]; window.stops=[];
+    const invoke=window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke=(cmd,args)=>{
+      if(cmd==='start_hearing_alerts') return Promise.resolve({ready:true,status:'本机模拟已就绪'});
+      if(cmd==='hearing_alert_sources') {sources.push(args);return Promise.resolve([])}
+      if(cmd==='infer_hearing_alert')return new Promise(resolve=>jobs.push({args,resolve}));
+      if(cmd==='stop_hearing_alerts'){stops.push(args);return Promise.resolve()}
+      return invoke(cmd,args);
+    };
+  });
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  return page;
+}
+
+test('beta4 offline manual advice requires no configured service and stays manual',async t=>{
+  const page=await localAdviceFixture(t);
+  await page.evaluate(()=>{
+    speak({text:'待核金额七百万。'});
+    speak({speakerRole:'ours',speakerLabel:'我方代理人',clusterId:'voice-other',reviewReason:null,alternativeText:null,
+      text:'合同复印件已经提交。'});
+  });
+  const answer=page.getByRole('button',{name:'立即拟答',disabled:false});
+  await answer.click();
+  await page.waitForFunction(()=>jobs.length===1);
+  const job=await page.evaluate(()=>jobs[0].args.request);
+  assert.equal(job.role,'ours');
+  assert.equal(job.topic,'手动拟答');
+  assert.ok(!JSON.stringify(job).includes('七百万'));
+  await page.evaluate(()=>jobs[0].resolve({advice:'核对原件保管人',statement:'请核对合同原件。',question:''}));
+  await page.getByText('核对原件保管人',{exact:true}).waitFor();
+  await page.evaluate(()=>speak({reviewReason:null,alternativeText:null,text:'请被告说明情况。'}));
+  await page.getByText('请被告说明情况。',{exact:true}).waitFor();
+  assert.deepEqual(await page.evaluate(()=>[jobs.length,sources.length,prompts.length]),[1,1,0]);
+  await page.getByRole('button',{name:'开启主动提醒',exact:true}).waitFor();
+  const field=page.getByPlaceholder('在本机结合笔录与案卷提问，按回车发送…');
+  await field.fill('应核对哪些凭证？');
+  await field.press('Enter');
+  await page.waitForFunction(()=>jobs.length===2);
+  assert.equal(await page.evaluate(()=>jobs[1].args.request.topic),'律师现场提问');
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  await click(page,'模拟二');
+  await page.evaluate(()=>jobs[1].resolve({advice:'已过期的本地结果',question:'',statement:''}));
+  await page.waitForFunction(()=>stops.length>0);
+  assert.equal(await page.getByText('已过期的本地结果').count(),0);
+  assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('应核对哪些凭证')),false);
+});
+
+test('beta4 changing to built-in advice revokes automatic external replies and never falls through',async t=>{
+  const page=await localAdviceFixture(t,true);
+  await click(page,'开启自动拟答');
+  const route=page.getByRole('combobox',{name:'本场拟答方式'});
+  await route.selectOption('device');
+  await page.evaluate(()=>speak({reviewReason:null,alternativeText:null,text:'请被告说明交付时间。'}));
+  await page.getByRole('button',{name:'立即拟答',exact:true}).click();
+  await page.waitForFunction(()=>jobs.length===1);
+  await page.getByRole('button',{name:'关闭本机拟答'}).click();
+  await page.evaluate(()=>jobs[0].resolve({advice:'已关闭结果',question:'',statement:''}));
+  await route.selectOption('configured');
+  await page.getByRole('button',{name:'开启自动拟答',exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  assert.equal(await page.getByText('已关闭结果').count(),0);
+});
+
+test('beta4 microphone readback is local only, scoped to a single explicit test, and never a transcript',async t=>{
+  const page=await betaMicFixture(t);
+  await page.evaluate(()=>{
+    const original=window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke=(name,args)=>name==='test_hearing_readback'
+      ? new Promise(resolve=>{window.practice={args,resolve}}):original(name,args);
+  });
+  const menu=page.getByTitle('录音选项');
+  await menu.click();
+  await page.getByLabel('本次录音麦克风').selectOption('模拟外接');
+  assert.equal(await page.evaluate(()=>!!window.practice),false);
+  await click(page,'试读转写');
+  await page.waitForFunction(()=>!!window.practice);
+  assert.deepEqual(await page.evaluate(()=>practice.args),{inputDevice:'模拟外接',farField:false});
+  await page.getByText(/试读中.*十三万元/).waitFor();
+  assert.ok(await page.getByRole('button',{name:'录音',exact:true}).isDisabled());
+  await page.evaluate(()=>practice.resolve('模拟展示 · 主稿与试读句相符 · 整段离线处理 0.6 秒'));
+  await page.getByText(/模拟展示.*0.6 秒/).waitFor();
+  await page.getByRole('button',{name:'关闭试音结果'}).click();
+  await menu.click();
+  await page.evaluate(()=>{window.practice=null});
+  await click(page,'试读转写');
+  await page.waitForFunction(()=>!!window.practice);
+  await click(page,'模拟二');
+  await page.evaluate(()=>practice.resolve('上一场试读不得显示'));
+  await page.getByText(/结束上一场试音/).waitFor({state:'hidden'});
+  assert.equal(await page.getByText(/上一场试读不得显示/).count(),0);
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+  assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('主稿与试读句相符')),false);
+  assert.ok((await read(page,h)).every(s=>!s.lines.length));
+});
+
+test('beta4 corrupted speech text is available only for deliberate review',async t=>{
+  const page=await betaMicFixture(t,false);
+  await click(page,'录音');
+  await page.getByText('停止录音',{exact:true}).waitFor();
+  await page.evaluate(()=>speak({text:'甲乙甲乙甲乙',reviewReason:'转写疑似重复或串词，请回听核对否定表述',
+    alternativeText:'没有签字',additionalText:'有签字'}));
+  await page.getByText('〔原话待核〕',{exact:true}).waitFor();
+  await click(page,'复制');
+  assert.ok(!/甲乙|没有签字|有签字/.test(await page.evaluate(()=>copied)));
+  await page.getByRole('button',{name:/待核 · 转写疑似重复/}).click();
+  const field=page.getByLabel('核对发言文字');
+  assert.equal(await field.inputValue(),'');
+  assert.equal(await page.getByRole('button',{name:'保存',exact:true}).isDisabled(),true);
+  await page.getByRole('button',{name:/候选一.*甲乙/}).waitFor();
+  await page.getByRole('button',{name:/候选三.*有签字/}).click();
+  await click(page,'保存');
+  await page.getByText('有签字',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>prompts.length),0);
+});

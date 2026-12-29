@@ -1,3 +1,5 @@
+mod hearing_sources;
+pub(crate) mod hearing_alerts;
 mod agent_config;
 mod skill_markdown;
 pub(crate) mod pi_paths;

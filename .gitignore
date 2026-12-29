@@ -9,3 +9,7 @@ __pycache__/
 .DS_Store
 *.log
 src-tauri/resources/asr/folion-speaker
+src-tauri/resources/asr/folion-live
+src-tauri/resources/asr/folion-whisper
+src-tauri/resources/asr/folion-sense
+src-tauri/resources/asr/folion-separate

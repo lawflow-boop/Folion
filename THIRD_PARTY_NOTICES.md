@@ -84,4 +84,14 @@ Folion can invoke the following tools via local subprocesses **only if the user 
 | **LibreOffice (`soffice`)** | Legacy Office document conversion fallback | MPL-2.0 |
 | **Whisper GGML / Sherpa-ONNX Models** | Optional downloaded offline speech/diarization model weights | Subject to each model's upstream license |
 
+The bundled `folion-live`, `folion-speaker` and `folion-sense` helpers use sherpa-onnx. `src-tauri/src/live_sherpa.h` and `src-tauri/src/sense_abi.h` adapt declarations from the [sherpa-onnx 1.13.8 C API](https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.8/sherpa-onnx/c-api/c-api.h) (Copyright 2023 Xiaomi Corporation, Apache-2.0). The optional `live-zh-v1` download uses [Silero VAD](https://github.com/snakers4/silero-vad), [Mandarin Streaming Zipformer INT8 (2025-06-30)](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-transducer/zipformer-transducer-models.html), and [pyannote Segmentation 3.0](https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/models.html).
+
+The optional `sensevoice-zh-v1` download uses the [sherpa-onnx INT8 export](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2) of [SenseVoice](https://github.com/FunAudioLLM/SenseVoice). Model weights are not included in the app bundle.
+
+The `folion-separate` worker uses the bundled ONNX Runtime C API (Microsoft, MIT). The optional `overlap-2-v1` model is the unmodified [Conv-TasNet 16 kHz ONNX export by welcomyou](https://huggingface.co/welcomyou/convtasnet-libri2mix-16k-onnx/tree/da50e0fa7789356790994bc898290134fef5d42d), based on [JorisCos/ConvTasNet_Libri2Mix_sepclean_16k](https://huggingface.co/JorisCos/ConvTasNet_Libri2Mix_sepclean_16k). The model card lists [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The weights are downloaded separately and are not included in the application bundle.
+
+`folion-whisper` links to the packaged whisper.cpp and ggml libraries. `src-tauri/src/whisper_abi.h` uses selected ABI declarations from [whisper.cpp 1.9.5](https://github.com/ggml-org/whisper.cpp) under the MIT license above.
+
+The optional offline hearing suggestions use an existing [llama.cpp](https://github.com/ggml-org/llama.cpp) installation and the [Unsloth Gemma 4 12B IT QAT GGUF](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF) quantization of [Google Gemma 4 12B IT](https://huggingface.co/google/gemma-4-12B-it). Neither the server nor these model weights are included in the application bundle.
+
 Users installing and operating optional external tools are responsible for complying with the respective licenses of those tools.

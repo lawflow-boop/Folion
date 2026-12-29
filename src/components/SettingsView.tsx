@@ -31,6 +31,7 @@ import type {
   AiTestResult,
   AsrDownloadProgress,
   CaseSummary,
+  HearingAlertModelStatus,
   HearingEngineStatus,
   KnowledgeSummary,
   LocalAgentScanResult,
@@ -75,6 +76,125 @@ interface SettingsViewProps {
   onCasesChanged?: () => Promise<void> | void;
   onIdentityAuditReport?: (report: import('../types').CaseIdentityAuditReport) => void;
   onNotify: (msg: string) => void;
+}
+
+// Mounted only on the hearing tab. A download can outlive this view or have
+// been started in another window, so the native status is authoritative.
+function HearingAlertModelSection() {
+  const desktop = isTauri();
+  const [status, setStatus] = useState<HearingAlertModelStatus | null>(null);
+  const [statusError, setStatusError] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
+  const [refresh, setRefresh] = useState(0);
+  const [requesting, setRequesting] = useState(false);
+  const inFlight = React.useRef(false);
+  const busy = requesting || !!status?.downloading;
+
+  useEffect(() => {
+    if (!desktop) return;
+    let timer: number | undefined;
+    let generation = 0;
+    const check = async () => {
+      window.clearTimeout(timer);
+      const ticket = ++generation;
+      if (document.hidden) return;
+      try {
+        const next = await backend.getHearingAlertModelStatus();
+        if (ticket !== generation || document.hidden) return;
+        setStatus(next);
+        setStatusError(false);
+        if (next.installed) setDownloadError('');
+        if (requesting || next.downloading) timer = window.setTimeout(check, 1500);
+      } catch {
+        if (ticket === generation) setStatusError(true);
+      }
+    };
+    void check();
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      generation++;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [desktop, refresh, requesting]);
+
+  const download = async () => {
+    if (!desktop || !status || status.installed || busy || inFlight.current || statusError) return;
+    inFlight.current = true;
+    setRequesting(true);
+    setDownloadError('');
+    try {
+      await backend.downloadHearingAlertModel();
+    } catch (error) {
+      setDownloadError(String(error));
+    } finally {
+      inFlight.current = false;
+      // Never re-enable the button on an earlier snapshot while the final check is pending.
+      setStatus(null);
+      setRequesting(false);
+      setRefresh(value => value + 1);
+    }
+  };
+
+  const total = Math.max(0, status?.totalBytes || 0);
+  const downloaded = Math.min(total, Math.max(0, status?.downloadedBytes || 0));
+  const percent = total > 0 ? Math.min(100, Math.floor(100 * downloaded / total)) : 0;
+  const size = total > 0 ? (total / 1e9).toFixed(2) : '6.72';
+  const verifying = busy && total > 0 && downloaded >= total;
+  return (
+    <section aria-label="主动提醒模型" className="space-y-3 rounded-[12px] border border-[var(--hairline)] bg-[var(--bg-paper)] p-5 text-[12px] tabular-nums text-[var(--text-secondary)]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">主动提醒 · Gemma 4 12B 量化版</h3>
+        {desktop && !statusError && status && !status.installed && (
+          <button type="button" disabled={busy} onClick={download}
+            className="flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] bg-[var(--bg-subtle)] px-3 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)] disabled:opacity-50">
+            {busy ? <Loader2 size={14} className="motion-safe:animate-spin" /> : <Download size={14} />}
+            {busy ? (verifying ? '正在校验…' : '下载中…') : downloaded > 0 ? '继续下载' : status.needsRepair ? '重新下载' : '下载模型'}
+          </button>
+        )}
+      </div>
+      <p className="leading-relaxed">
+        首次下载约 {size} GB，支持断点续传。下载不会启动模型或更改默认 AI 设置。每场需在「录音选项」中开启主动提醒。提醒仅在本机生成，不调用联网 AI。
+      </p>
+      {!desktop ? (
+        <p>请在 Folion Beta 桌面端查看本机状态和下载模型。</p>
+      ) : statusError ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <span role="alert" className="text-[var(--warning)]">无法确认本机模型状态。</span>
+          <button type="button" onClick={() => setRefresh(value => value + 1)}
+            className="rounded-[6px] bg-[var(--bg-subtle)] px-2 py-1 hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+            重新检查
+          </button>
+        </div>
+      ) : !status ? (
+        <p role="status">正在检查本机模型…</p>
+      ) : (
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span role="status" className="font-medium text-[var(--text-primary)]">
+              {status.installed ? '模型已安装' : verifying ? '下载完成，正在校验' : busy ? '正在下载模型' : downloaded > 0 ? '模型下载未完成' : '模型未下载'}
+            </span>
+            {!status.installed && (busy || downloaded > 0) && (
+              <span>{(downloaded / 1e9).toFixed(2)} / {size} GB{total > 0 && ' · ' + percent + '%'}</span>
+            )}
+          </div>
+          {!status.installed && (busy || downloaded > 0) && (
+            <div role="progressbar" aria-label="主动提醒模型下载进度" aria-valuemin={0} aria-valuemax={100}
+              aria-valuenow={total ? percent : undefined} className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+              <div className="h-full rounded-full bg-[var(--accent)]" style={{width: percent + '%'}} />
+            </div>
+          )}
+          {!status.runtimeReady ? (
+            <p className="text-[var(--warning)]">未检测到 llama-server。即使已下载模型，主动提醒也仅使用本机规则。</p>
+          ) : (
+            <p>已检测到 llama-server。{!status.installed && '模型安装前仅使用本机规则。'}</p>
+          )}
+        </div>
+      )}
+      {status?.needsRepair && <p role="alert" className="text-[var(--warning)]">校验未通过。重新下载成功后会保留原模型文件，供人工核对。</p>}
+      {downloadError && <p role="alert" className="break-words text-[var(--danger)]">下载未完成，{downloadError}</p>}
+    </section>
+  );
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -356,7 +476,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     {
       key: 'hearing',
       label: '庭审与语音',
-      desc: '内置离线中文模型与我方声纹',
+      desc: '转写、主动提醒与我方声纹',
       icon: <Mic size={15} strokeWidth={1.6} />,
     },
     {
@@ -2432,10 +2552,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        内置离线语音转写引擎（开箱即用 · 零外部依赖）
+                        本机离线语音转写
                       </div>
                       <p className="mt-1 text-[12px] text-[var(--text-secondary)]">
-                        Folion 已直接内置轻量化开源 Whisper + Apple Silicon 加速引擎，不依赖任何本机命令行或云端接口。选择离线引擎时，录音与转写在本机完成。
+                        选择离线引擎时，录音与转写在本机完成。请先下载一款 Whisper 语音转写模型。CAM++ 可辅助区分说话人。
                       </p>
                     </div>
                     <span
@@ -2457,7 +2577,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         离线中文语音模型（按需下载）
                       </div>
                       <p className="mt-0.5 text-[12px] text-[var(--text-tertiary)]">
-                        为保持安装包轻巧，中文模型在需要时一键下载至本机 <code>Application Support/Folion Beta/models/asr</code>，下载一次即可永久离线使用。
+                        模型下载到本机 <code>Application Support/Folion Beta/models/asr</code>。加装「实时字幕与多人分段」后，本机转写可显示临时字幕。临时字幕不写入笔录。
                       </p>
                     </div>
                   </div>
@@ -2476,7 +2596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-2 tabular-nums">
                                 <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                                   {m.label}
                                 </span>
@@ -2497,6 +2617,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </div>
                               <div className="mt-1 text-[12px] text-[var(--text-secondary)]">
                                 {m.description}
+                                {m.id === 'live-zh-v1' && !hearingStatus?.activeModelId && (
+                                  <span className="block text-[var(--warning)]">请同时下载一款 Whisper 语音转写模型。</span>
+                                )}
                               </div>
                             </div>
 
@@ -2573,6 +2696,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     })}
                   </div>
                 </section>
+
+                <HearingAlertModelSection />
 
                 <section className="space-y-3.5 rounded-[12px] border border-[var(--hairline)] bg-[var(--bg-paper)] p-5">
                   <div className="flex items-center justify-between gap-2">

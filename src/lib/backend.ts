@@ -27,6 +27,7 @@ import type {
   GenerateEvidenceListResult,
   GeneratedDocFile,
   GlobalSearchHit,
+  HearingAlertModelStatus,
   HearingEngineStatus,
   HearingUtteranceResult,
   InboxItem,
@@ -1536,6 +1537,16 @@ export const backend = {
   },
 
   // ========== Self-Contained Offline Courtroom ASR & Voiceprint ==========
+  async getHearingAlertModelStatus(): Promise<HearingAlertModelStatus> {
+    if (!isTauri()) throw new Error('请在桌面端查看本机提醒模型状态');
+    return invokeTauri<HearingAlertModelStatus>('hearing_alert_model_status');
+  },
+
+  async downloadHearingAlertModel(): Promise<void> {
+    if (!isTauri()) throw new Error('请在桌面端下载本机提醒模型');
+    return invokeTauri<void>('download_hearing_alert_model');
+  },
+
   async getHearingEngineStatus(): Promise<HearingEngineStatus> {
     if (isTauri()) {
       return invokeTauri<HearingEngineStatus>('get_hearing_engine_status');
@@ -1602,6 +1613,33 @@ export const backend = {
     return '已在演示模式模拟录入我方声纹';
   },
 
+  async testHearingReadback(inputDevice:string|undefined, farField:boolean): Promise<string> {
+    if (!isTauri()) throw new Error('请在桌面端试读');
+    return invokeTauri<string>('test_hearing_readback',{inputDevice,farField});
+  },
+
+  async testHearingMic(inputDevice?: string): Promise<string> {
+    if (!isTauri()) throw new Error('请在桌面端试音');
+    return invokeTauri<string>('test_hearing_mic', { inputDevice });
+  },
+
+  async separateHearingClip(taskId: string, caseId: string, proceedingId: string, sessionId: string, replayId: string): Promise<{text: string; audio: string}[]> {
+    if (!isTauri()) throw new Error('仅本机支持重叠语音分离');
+    return invokeTauri('separate_hearing_clip', {taskId, caseId, proceedingId, sessionId, replayId});
+  },
+
+  async retryHearingClip(taskId: string, caseId: string, proceedingId: string, sessionId: string, replayId: string): Promise<string> {
+    if (!isTauri()) throw new Error('仅本机录音中的待核片段可以重新识别');
+    return invokeTauri<string>('retry_hearing_clip', {taskId, caseId, proceedingId, sessionId, replayId});
+  },
+
+  async replayHearingClip(
+    taskId: string, caseId: string, proceedingId: string, sessionId: string, replayId: string
+  ): Promise<string> {
+    if (!isTauri()) throw new Error('请在桌面端回听');
+    return invokeTauri<string>('replay_hearing_clip', { taskId, caseId, proceedingId, sessionId, replayId });
+  },
+
   async prepareHearingMic(): Promise<void> {
     if (isTauri()) return invokeTauri<void>('prepare_hearing_mic');
   },
@@ -1619,11 +1657,15 @@ export const backend = {
     proceedingId?: string,
     taskId?: string,
     ourRole?: string,
-    expectedEngine?: string
+    expectedEngine?: string,
+    inputDevice?: string,
+    farField?: boolean
   ): Promise<void> {
     if (isTauri()) {
       return invokeTauri<void>('start_hearing_mic_native', {
         expectedEngine,
+        inputDevice,
+        farField,
         ourRole,
         sessionId,
         opposingParty,

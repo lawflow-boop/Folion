@@ -8,6 +8,7 @@ static LIVE: Mutex<Option<Arc<Control>>> = Mutex::new(None);
 
 pub(super) struct Control {
     pub id: String,
+    pub capture: OnceLock<Arc<capture::Capture>>,
     pub stop: Arc<AtomicBool>,
     pub offline: AtomicBool,
     pub switched: AtomicBool,
@@ -18,7 +19,7 @@ pub(super) struct Control {
 impl Control {
     fn new(id: String, local: bool, has_local: bool) -> Self {
         Self {
-            id, stop: Arc::new(AtomicBool::new(false)),
+            id, capture: OnceLock::new(), stop: Arc::new(AtomicBool::new(false)),
             offline: AtomicBool::new(local), switched: AtomicBool::new(local),
             released: AtomicBool::new(false), has_local,
         }
@@ -53,11 +54,12 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut slot = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &self.0)) { *slot = None; }
+        if let Some(capture) = self.0.capture.get() { capture.close(); }
         self.0.released.store(true, Ordering::SeqCst);
     }
 }
 
-fn current(id: &str) -> Result<Option<Arc<Control>>, String> {
+pub(super) fn current(id: &str) -> Result<Option<Arc<Control>>, String> {
     let slot = LIVE.lock().map_err(|_| "无法确认麦克风状态")?;
     match slot.as_ref() {
         Some(t) if t.id != id => Err("录音任务已变化，请核对当前场次".into()),

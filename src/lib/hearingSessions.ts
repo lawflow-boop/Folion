@@ -4,14 +4,26 @@ import { mergeHearingSessions } from './hearingMerge';
 export type SpeakerRole = 'judge' | 'ours' | 'opposing' | 'other';
 
 export interface Utterance {
+  originalMixedText?:string;
+  separatedTrack?:1|2;
+  continuation?: boolean;
+  voiceContinuation?: boolean;
+  identityBackfilled?: boolean;
+  singleSpeaker?: boolean;
   id: string;
   clusterId?: string;
-  recordingId?: string;
+  recordingId?: string; // Local merge boundary, independent of the native recording task.
+  shortSpeechPending?: boolean;
+  reviewReason?: string;
+  alternativeText?: string;
+  additionalText?: string | null;
+  candidateSources?: string[];
   role: SpeakerRole;
   speaker: string;
   matchReason?: string;
   text: string;
   time: string;
+  lastSpeechTime?: string; // Latest source segment, while time remains the start shown to the user.
   updatedAtMs?: number;
 }
 

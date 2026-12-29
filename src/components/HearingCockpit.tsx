@@ -1,4 +1,11 @@
 import { hearingQuestion } from '../lib/hearingQuestions';
+import { HearingSeparation } from './HearingSeparation';
+import { HearingClipRetry } from './HearingClipRetry';
+import { HearingSpeakerPresets } from './HearingSpeakerPresets';
+import { HearingReviewList, hearingReviewEntries, type ReviewEntry, type ReviewTarget } from './HearingReviewList';
+import { automaticChairLabel, detectHearingProfile, presetChoices, speakerPresets, typedSpeakerRole, type HearingProfile } from '../lib/hearingPresets';
+import { asSingleSpeaker, backfillVoice, correctIdentity } from '../lib/hearingIdentity';
+import { boundaryText, compactInterjection, groupHearingLines, hearingTranscript, mergeOrAppendUtterance, reviewLabel, unreliableText } from '../lib/hearingGrouping';
 import { useScopedState } from '../hooks/useScopedState';
 import { copyText } from '../lib/clipboard';
 import {
@@ -6,6 +13,8 @@ import {
   persistTranscript, type TranscriptUpdate, type HearingSession, type SpeakerRole, type Utterance,
 } from '../lib/hearingSessions';
 import { useHearingHistory } from '../hooks/useHearingHistory';
+import { useHearingAlerts } from '../hooks/useHearingAlerts';
+import { HearingAlertsPanel } from './HearingAlertsPanel';
 import { isImeKey } from '../lib/keyboard';
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -34,6 +43,8 @@ import type {
   BinaryPreviewData,
   FilePreview,
   HearingEngineStatus,
+  HearingProgress,
+  HearingTask,
   HearingUtteranceResult,
   TreeNode,
 } from '../types';
@@ -58,6 +69,9 @@ interface HearingCockpitProps {
   casePath?: string;
   proceedingId?: string;
   proceedingStage?: string;
+  causeOfAction?: string;
+  caseNumber?: string;
+  court?: string;
   ourRole?: string;
   ourParty?: string;
   opposingParty?: string;
@@ -127,75 +141,221 @@ function speakerBorderColor(u: Utterance): string {
   return SPEAKER_PALETTE[Math.abs(h) % SPEAKER_PALETTE.length];
 }
 
-function mergeOrAppendUtterance(prev: Utterance[], incoming: Utterance, editing: string | null): Utterance[] {
-  if (prev.length === 0) return [incoming];
-  const last = prev[prev.length - 1];
-  const sameSpeaker =
-    (incoming.clusterId && last.clusterId && incoming.clusterId === last.clusterId) ||
-    (!incoming.clusterId && !last.clusterId && incoming.speaker === last.speaker);
-  const recent =
-    last.updatedAtMs != null && incoming.updatedAtMs != null &&
-    incoming.updatedAtMs >= last.updatedAtMs && incoming.updatedAtMs - last.updatedAtMs <= 30_000;
-  // Keep text arriving during correction separate from the editable snapshot.
-  if (sameSpeaker && recent && last.id !== editing && last.recordingId === incoming.recordingId) {
-    const lastTrim = last.text.trimEnd();
-    const needsPunct =
-      lastTrim.length > 0 && !/[。！？!?，,；;：:]$/.test(lastTrim);
-    const mergedText = `${lastTrim}${needsPunct ? '，' : ''}${incoming.text.trimStart()}`;
-    return [
-      ...prev.slice(0, -1),
-      {
-        ...last,
-        text: mergedText,
-        updatedAtMs: incoming.updatedAtMs || Date.now(),
-      },
-    ];
-  }
-  return [...prev, incoming];
+type CaptureOwner = HearingTask & { recordingId: string; singleSpeaker?: string };
+
+function belongsTo(owner: HearingTask | null, event: HearingTask | HearingUtteranceResult) {
+  return !!owner && owner.taskId === event.taskId && owner.sessionId === event.sessionId &&
+    owner.caseId === event.caseId && owner.proceedingId === event.proceedingId;
 }
 
-const LITIGATION_PRESETS: { label: string; role: SpeakerRole }[] = [
-  { label: '审判长', role: 'judge' },
-  { label: '原告', role: 'ours' },
-  { label: '被告', role: 'opposing' },
-  { label: '书记员', role: 'other' },
-  { label: '证人', role: 'other' },
-  { label: '第三人', role: 'other' },
-];
+// One selector keeps the controls for long turns compact. Editing a phrase
+// pins the controls to that phrase, including while new speech is arriving.
+function VoiceTurnActions({turn, editingId, renderActions, onHighlight}: {
+  turn: Utterance[];
+  editingId: string | null;
+  renderActions: (line: Utterance, index: number, grouped: boolean, compact: boolean) => React.ReactNode;
+  onHighlight: (id: string | null) => void;
+}) {
+  const [selected, setSelected] = useState(turn[0].id);
+  const editing = turn.some(line => line.id === editingId);
+  const index = Math.max(0, turn.findIndex(line => line.id === (editing ? editingId : selected)));
+  const line = turn[index];
+  useEffect(() => { if (editing && editingId) setSelected(editingId); }, [editing, editingId]);
+  return (
+    <>
+      <select aria-label="选择本段发言" value={line.id} disabled={editing}
+        onChange={event => { setSelected(event.target.value); onHighlight(event.target.value); }}
+        onFocus={() => onHighlight(line.id)} onBlur={() => onHighlight(null)}
+        className="h-6 min-w-0 max-w-[170px] flex-1 truncate rounded-[6px] border border-[var(--hairline-strong)] bg-[var(--bg-paper)] px-1 text-[11.5px] tabular-nums text-[var(--text-secondary)]">
+        {turn.map((part, i) => (
+          <option key={part.id} value={part.id}>
+            第 {i + 1} 条 · {reviewLabel(part) && '待核 · '}{part.text.slice(0, 30)}
+          </option>
+        ))}
+      </select>
+      {renderActions(line, index, true, true)}
+    </>
+  );
+}
 
-const SECOND_INSTANCE_PRESETS: { label: string; role: SpeakerRole }[] = [
-  { label: '审判长', role: 'judge' },
-  { label: '上诉人', role: 'ours' },
-  { label: '被上诉人', role: 'opposing' },
-  { label: '书记员', role: 'other' },
-  { label: '证人', role: 'other' },
-  { label: '第三人', role: 'other' },
-];
+function TranscriptChoices({line, draft, onFill}: {line: Utterance; draft: string; onFill: (text: string) => void}) {
+  const [manual, setManual] = useState<string | null>(null);
+  const choices = [line.text, line.alternativeText, line.additionalText];
+  return (
+    <>
+      {choices.map((candidate, index) => candidate && (
+        <button
+          key={index}
+          type="button"
+          aria-pressed={draft === candidate}
+          aria-description={line.candidateSources?.[index] || undefined}
+          onClick={() => {
+            if (!choices.includes(draft)) setManual(draft);
+            onFill(candidate);
+          }}
+          className="w-full rounded px-1.5 py-1 text-left text-[12px] leading-5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+        >
+          <span>{['候选一', '候选二', '候选三'][index]}　{candidate}</span>
+          {line.candidateSources?.[index] && (
+            <span aria-hidden="true" className="ml-1.5 text-[11.5px] text-[var(--text-tertiary)]">
+              {line.candidateSources[index]}
+            </span>
+          )}
+        </button>
+      ))}
+      {manual !== null && draft !== manual && choices.includes(draft) && (
+        <button type="button" onClick={() => onFill(manual)}
+          className="w-full rounded px-1.5 py-0.5 text-left text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+          恢复手改文字
+        </button>
+      )}
+    </>
+  );
+}
 
-const RETRIAL_PRESETS: { label: string; role: SpeakerRole }[] = [
-  { label: '审判长', role: 'judge' },
-  { label: '再审申请人', role: 'ours' },
-  { label: '再审被申请人', role: 'opposing' },
-  { label: '书记员', role: 'other' },
-  { label: '第三人', role: 'other' },
-];
+function ShortReplyMenu({draft, onFill}: {draft: string; onFill: (text: string) => void}) {
+  const [fill, setFill] = useState<{before: string; after: string} | null>(null);
+  return (
+    <details className="w-full text-[12px] leading-5 text-[var(--text-secondary)]">
+      <summary className="w-fit cursor-pointer py-0.5 hover:text-[var(--text-primary)]">常用短答</summary>
+      <p className="text-[11.5px]">点击只填入文字，核对后再保存。</p>
+      <div className="mt-1 grid grid-cols-2 gap-1">
+        {['认可', '不认可', '有异议', '无异议', '同意', '不同意', '有', '没有'].map(text => (
+          <button key={text} type="button"
+            onClick={() => {
+              if (text === draft) return;
+              setFill({before: fill?.after === draft ? fill.before : draft, after: text});
+              onFill(text);
+            }}
+            className="h-6 rounded-[6px] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]"
+          >{text}</button>
+        ))}
+      </div>
+      {fill && fill.after === draft && fill.before !== draft && (
+        <button type="button" onClick={() => { onFill(fill.before); setFill(null); }}
+          className="mt-1 h-6 rounded-[6px] px-1.5 hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+          恢复填入前的文字
+        </button>
+      )}
+    </details>
+  );
+}
 
-const EXECUTION_PRESETS: { label: string; role: SpeakerRole }[] = [
-  { label: '执行法官', role: 'judge' },
-  { label: '申请执行人', role: 'ours' },
-  { label: '被执行人', role: 'opposing' },
-  { label: '书记员', role: 'other' },
-  { label: '案外人', role: 'other' },
-];
+// Explicit allowlist. Audio capabilities and native task identifiers never enter the transcript.
+function transcriptLine(result: HearingUtteranceResult, id: string, profile?: HearingProfile): Utterance {
+  const reviewReason = result.reviewReason?.trim() || undefined;
+  const role = mapLegacyRole(result.speakerRole);
+  const pending = result.shortSpeech || reviewReason;
+  const alternativeText = pending ? result.alternativeText?.trim() || undefined : undefined;
+  const additionalText = pending ? result.additionalText?.trim() || undefined : undefined;
+  const ambiguous = result.clusterId?.startsWith('unbound-') || /^(身份待核|发言人待核|多人待核|未知)/.test(result.speakerLabel)
+    || /多人|重叠|交叠|请补录|人声不清/.test(reviewReason || '');
+  const voiceContinuation = result.voiceContinuation === true && !!result.clusterId && !ambiguous;
+  const unidentified = ambiguous || (!voiceContinuation && (result.shortSpeech ||
+    /身份待核|发言人待核/.test(reviewReason || ''))) || (!result.clusterId && !!reviewReason);
+  return {
+    id,
+    clusterId: unidentified && !result.clusterId?.startsWith('unbound-') ? 'unbound-' + id : result.clusterId,
+    speaker: unidentified ? (result.speakerLabel === '多人待核' ? '多人待核：' : '身份待核：')
+      : normalizeSpeakerDisplay(automaticChairLabel(result.speakerLabel, role, profile, result.matchReason)),
+    role: unidentified ? 'other' : role,
+    matchReason: result.matchReason,
+    continuation: result.continuation || undefined,
+    voiceContinuation: voiceContinuation || undefined,
+    text: result.text,
+    time: result.time,
+    shortSpeechPending: result.shortSpeech || undefined,
+    reviewReason,
+    alternativeText,
+    additionalText,
+    candidateSources: (alternativeText || additionalText) && Array.isArray(result.candidateSources)
+      ? result.candidateSources.slice(0, 3).map(source => typeof source === 'string' ? source.trim() : '')
+      : undefined,
+  };
+}
 
-const ARBITRATION_PRESETS: { label: string; role: SpeakerRole }[] = [
-  { label: '首席仲裁员', role: 'judge' },
-  { label: '仲裁员', role: 'judge' },
-  { label: '申请人', role: 'ours' },
-  { label: '被申请人', role: 'opposing' },
-  { label: '仲裁秘书', role: 'other' },
-  { label: '证人', role: 'other' },
-];
+function applyRelabel(lines: Utterance[], result: HearingUtteranceResult, profile?: HearingProfile) {
+  if (!result.relabelCluster || result.shortSpeech || result.reviewReason?.trim()) return lines;
+  const [cid, label, role] = result.relabelCluster;
+  if (!cid || cid.startsWith('unbound-')) return lines;
+  const mapped = mapLegacyRole(role);
+  const speaker = normalizeSpeakerDisplay(automaticChairLabel(label, mapped, profile, result.matchReason));
+  return lines.map(line => line.clusterId === cid && line.matchReason !== '人工更正' && !reviewLabel(line)
+    ? {...line, speaker, role: mapped} : line);
+}
+
+// Lifetime is bounded by the native clip's remaining time, including time spent in the queue.
+function useLiveReplay(owner: CaptureOwner | null, lines: Utterance[], notify: (message: string) => void) {
+  const [clips, setClips] = useState(new Map<string, {id: string; expires: number}>());
+  const [playing, setPlaying] = useState<string | null>(null);
+  const playback = useRef<HTMLAudioElement | null>(null);
+  const stop = React.useCallback(() => {
+    const audio = playback.current;
+    if (!audio) return;
+    playback.current = null;
+    audio.onerror = audio.onended = null;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    setPlaying(null);
+  }, []);
+
+  React.useLayoutEffect(() => {
+    setClips(new Map());
+    return stop;
+  }, [owner, stop]);
+
+  React.useLayoutEffect(() => {
+    if (playing && (!clips.has(playing) || !lines.some(row => row.id === playing && (reviewLabel(row) || row.identityBackfilled)))) stop();
+  }, [clips, playing, lines, stop]);
+
+  useEffect(() => {
+    if (!clips.size) return;
+    const expires = Math.min(...Array.from(clips.values(), c => c.expires));
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setClips(prev => new Map([...prev].filter(([, clip]) => clip.expires > now)));
+    }, Math.max(0, expires - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [clips]);
+
+  const register = React.useEffectEvent((result: HearingUtteranceResult, line: Utterance) => {
+    const id = result.replayId;
+    const ttl = Math.min(30_000, result.replayRemainingMs ?? 0);
+    if (!id || !(ttl > 0) || !belongsTo(owner, result) || !reviewLabel(line)) return;
+    const expires = Date.now() + ttl;
+    setClips(prev => new Map(prev).set(line.id, {id, expires}));
+  });
+
+  const toggle = async (lineId: string) => {
+    stop();
+    const clip = clips.get(lineId);
+    if (!owner || !clip || playing === lineId) return;
+    const audio = new Audio();
+    playback.current = audio;
+    setPlaying(lineId);
+    const fail = () => {
+      if (playback.current !== audio) return;
+      stop();
+      setClips(prev => {
+        const next = new Map(prev);
+        next.delete(lineId);
+        return next;
+      });
+      notify('片段已过期或无法回听，仅可回听本场最近 30 秒内的待核发言。');
+    };
+    try {
+      const wav = await backend.replayHearingClip(owner.taskId, owner.caseId, owner.proceedingId, owner.sessionId, clip.id);
+      if (playback.current !== audio) return;
+      if (!wav || Date.now() >= clip.expires) return fail();
+      audio.onended = () => { if (playback.current === audio) stop(); };
+      audio.onerror = fail;
+      audio.src = 'data:audio/wav;base64,' + wav;
+      await audio.play();
+    } catch { fail(); }
+  };
+  return {clips, register, toggle, playing, stop};
+}
 
 function normalizeSpeakerDisplay(label: string): string {
   const clean = label.trim().replace(/[：:]+$/, '');
@@ -208,6 +368,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   casePath = '',
   proceedingId = 'proc-1',
   proceedingStage = '一审',
+  court, caseNumber, causeOfAction,
   ourRole = '我方为原告',
   ourParty = '',
   opposingParty = '',
@@ -225,38 +386,6 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   onOpenHearingSettings,
   onToast,
 }) => {
-  const isArbitration =
-    proceedingStage.includes('仲裁') ||
-    caseName.includes('仲裁') ||
-    ourRole.includes('申请人');
-  const presets = proceedingStage.includes('二审')
-    ? SECOND_INSTANCE_PRESETS
-    : proceedingStage.includes('再审')
-    ? RETRIAL_PRESETS
-    : proceedingStage.includes('执行')
-    ? EXECUTION_PRESETS
-    : isArbitration
-    ? ARBITRATION_PRESETS
-    : LITIGATION_PRESETS;
-
-  // Prefer the role for this stage when the label also mentions the earlier one.
-  const party = presets.find(p => p.role === 'opposing')?.label;
-  const reversed = !!party && (ourRole.includes(party) ||
-    (party === '再审被申请人' && ourRole.includes('被申请人')));
-  const SPEAKER_PRESETS = presets.map(({ label, role }): {label: string; role: SpeakerRole} => ({
-    label,
-    role: reversed && (role === 'ours' || role === 'opposing')
-      ? (role === 'ours' ? 'opposing' : 'ours') : role,
-  }));
-  const inferRoleFromLabel = (value: string): SpeakerRole | undefined => {
-    const label = value.trim().replace(/[：:]+$/, '');
-    if (/我方/.test(label)) return 'ours';
-    if (/对方/.test(label)) return 'opposing';
-    if (/审判长|审判员|法官|仲裁员|首席/.test(label)) return 'judge';
-    if (/^(证人|第三人|书记员|仲裁秘书|案外人)/.test(label)) return 'other';
-    return SPEAKER_PRESETS.find(p => label === p.label || label === p.label + '代理人')?.role;
-  };
-
   const [fitPage, setFitPage] = useState(false);
   const [rightTab, setRightTab] = useState<'chat' | 'speakers'>('chat');
   const scope = JSON.stringify([caseId, proceedingId]);
@@ -282,6 +411,18 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const [fileQuery, setFileQuery] = useState('');
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [recording, setRecording] = useState(false);
+  const [singleSpeaker, setSingleSpeaker] = useState(false);
+  const [speakerName, setSpeakerName] = useState('');
+  const [farField, setFarField] = useState(false);
+  const [inputDevice, setInputDevice] = useState('');
+  const [testStatus, setTestStatus] = useState<{running: boolean; message: string} | null>(null);
+  const [progress, setProgress] = useState<HearingProgress | null>(null);
+  const [partial, setPartial] = useState('');
+  const captionRef = useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const view = captionRef.current;
+    if (view) view.scrollTop = view.scrollHeight;
+  }, [partial]);
   const [recognition, setRecognition] = useState('');
   const [micLevel, setMicLevel] = useState(0);
   const [activeMicName, setActiveMicName] = useState<string>('');
@@ -309,7 +450,9 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const draftKey = JSON.stringify([caseId, proceedingId, activeSessionId]);
   const consentKey = JSON.stringify([draftKey, answerModel, answerLocal, answerEndpoint]);
   const [permission, setAutoSuggest] = useScopedState(consentKey, false);
-  const autoSuggest = answerReady && permission;
+  const [preferOnDevice, setPreferOnDevice] = useScopedState(draftKey, false);
+  const useOnDevice = isTauri() && (!answerReady || preferOnDevice);
+  const autoSuggest = !useOnDevice && answerReady && permission;
   const [answerHint, setAnswerHint] = useScopedState(draftKey, '');
   const [newSpeaker, setNewSpeaker] = useScopedState(draftKey, '说话人 1');
   const [newText, setNewText] = useScopedState(draftKey, '');
@@ -321,6 +464,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const [editRole, setEditRole] = useState<SpeakerRole>('other');
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [editTextDraft, setEditTextDraft] = useState('');
+  const [activePart, setActivePart] = useState<string | null>(null);
   const activeEdit = useRef<string | null>(null);
   activeEdit.current = editingTextId;
   React.useLayoutEffect(() => {
@@ -343,6 +487,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const lastTextRef = useRef<string>('');
   const activeSessionIdRef = useRef<string>(activeSessionId);
   const autoSuggestRef = useRef<boolean>(autoSuggest);
+  const transcriptParts = useRef(new Map<string, HTMLSpanElement>());
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
   activeSessionIdRef.current = activeSessionId;
@@ -447,6 +592,95 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0] || createDefaultSession(1);
   const lines = activeSession.lines;
+  const [profileOverride, setProfileOverride] = useScopedState<HearingProfile | ''>(draftKey, '');
+  const automatic = detectHearingProfile({proceedingStage, ourRole, caseName, court, caseNumber, causeOfAction});
+  const profile = profileOverride || automatic;
+  // Late native events, queued chunks and imports keep their original session.
+  const hearingProfilesByScope = useRef(new Map<string, HearingProfile>());
+  React.useLayoutEffect(() => {
+    hearingProfilesByScope.current.set(draftKey, profile);
+  }, [draftKey, profile]);
+  const presets = React.useMemo(() => speakerPresets(profile, ourRole), [profile, ourRole]);
+  const choices = React.useMemo(() => presetChoices(presets, lines), [presets, lines]);
+  const inferRoleFromLabel = (value: string) => typedSpeakerRole(value, choices);
+  const presetProps = {auto: automatic, selection: profileOverride, options: choices, onSwitch: setProfileOverride};
+  const manualSpeakersId = React.useId();
+  const speakerTurns = React.useMemo(() => groupHearingLines(lines), [lines]);
+  const alerts = useHearingAlerts({
+    caseId, proceedingId, sessionId: activeSession.id, ourRole, ourParty, opposingParty, lines, profile,
+  });
+  const alertPanel = useRef<HTMLDivElement>(null);
+  const toggleAlerts = () => {
+    if (optionsRef.current) optionsRef.current.open = false;
+    alerts.toggle();
+  };
+  function answerLine(line:Utterance) {
+    if (reviewLabel(line)) return;
+    if (!useOnDevice) { void triggerAnswerSuggestion(line.text,line.speaker,line.time); return; }
+    setRightTab('chat');
+    alerts.manual(line);
+    requestAnimationFrame(() => alertPanel.current?.scrollIntoView({block:'start'}));
+  }
+  const reviewQueue = React.useMemo(() => hearingReviewEntries(lines), [lines]);
+  const [reviewScope, setReviewScope] = useState<string | null>(null);
+  const showReviewList = reviewScope === draftKey;
+  const listToggle = useRef<HTMLButtonElement>(null);
+  const speakerEditor = useRef<HTMLInputElement>(null);
+  const textEditor = useRef<HTMLInputElement>(null);
+  const reviewFocus = useRef<ReviewTarget | null>(null);
+  const reviewButtons = useRef(new Map<string, HTMLButtonElement>());
+  const lastReview = useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    lastReview.current = null;
+    reviewFocus.current = null;
+    setReviewScope(null);
+  }, [draftKey]);
+
+  const focusEditor = (target: ReviewTarget) => {
+    const input = target === 'identity' ? speakerEditor.current : textEditor.current;
+    if (!input) return;
+    input.focus({preventScroll:true});
+    const block = target === 'identity' ? input.parentElement?.parentElement : input.parentElement;
+    (block ?? input).scrollIntoView({block:'center',behavior:'instant'});
+  };
+  React.useLayoutEffect(() => {
+    if (reviewFocus.current) focusEditor(reviewFocus.current);
+    reviewFocus.current = null;
+  }, [editingTextId, editingUtteranceId]);
+
+  const locateReview = ({line}: ReviewEntry, target: ReviewTarget) => {
+    if ((target === 'identity' ? editingUtteranceId : editingTextId) === line.id) {
+      focusEditor(target);
+      return;
+    }
+    if (textEditor.current || speakerEditor.current) {
+      onToast('请先保存或取消正在编辑的发言。');
+      focusEditor(textEditor.current ? 'text' : 'identity');
+      return;
+    }
+    lastReview.current = line.id;
+    reviewFocus.current = target;
+    if (target === 'identity') editSpeaker(line);
+    else editLine(line);
+  };
+
+  const jumpToReview = () => {
+    if (!reviewQueue.length) return;
+    if (textEditor.current || speakerEditor.current) {
+      onToast('请先保存或取消正在编辑的发言。');
+      return;
+    }
+    const previous = lines.findIndex(line => line.id === lastReview.current);
+    const next = reviewQueue.find(entry => entry.number > previous + 1) || reviewQueue[0];
+    if (next.target === 'identity') {
+      locateReview(next, 'identity');
+      return;
+    }
+    const button = reviewButtons.current.get(next.line.id);
+    button?.focus({preventScroll: true});
+    button?.scrollIntoView({block: 'center', behavior: 'instant'});
+  };
+
   const sessionSuggestions = suggestions.filter(s => s.sessionId === activeSession.id || (!s.sessionId && activeSession === sessions[0]));
   const answering = sessionSuggestions.find(s => s.loading);
   const recentVoice = React.useMemo(() => {
@@ -454,6 +688,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       if (lines[i].matchReason && lines[i].matchReason !== '人工更正') return lines[i];
     }
   }, [lines]);
+  const hasLivePack = engineStatus?.models?.some(m => m.id === 'live-zh-v1' && m.downloaded);
   const hasSpeakerModel = engineStatus?.models?.some(m => m.id === 'campp-zh-cn' && m.downloaded);
   const voiceState = recentVoice?.matchReason || (hasSpeakerModel ? 'CAM++ 已安装 · 等待发言' : '未检测到 CAM++ · 请检查语音设置');
 
@@ -476,15 +711,25 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   currentCaseIdRef.current = caseId;
   const currentProceedingIdRef = useRef(proceedingId);
   currentProceedingIdRef.current = proceedingId;
-  const recordingOwnerRef = useRef<{
-    caseId: string;
-    proceedingId?: string;
-    sessionId: string;
-    taskId: string;
-  } | null>(null);
+  const recordingOwnerRef = useRef<CaptureOwner | null>(null);
+  // Release confirmation and completion of second-pass recognition are independent.
+  const lastCapture = useRef<CaptureOwner | null>(null);
+  const processingHere = !!progress && !progress.finished && progress.caseId === caseId &&
+    progress.proceedingId === proceedingId && progress.sessionId === activeSession.id;
+  const draining = !recording && !recordingOwnerRef.current && !!progress && !progress.finished;
+  const [phase, setPhase] = useState<'idle' | 'authorizing' | 'starting' | 'switching' | 'stopping'>('idle');
 
   const recordingHere = recording && recordingOwnerRef.current?.caseId === caseId &&
     recordingOwnerRef.current.proceedingId === proceedingId && recordingOwnerRef.current.sessionId === activeSession.id;
+
+  const currentCapture = recordingHere && phase !== 'stopping' && !testStatus?.running ? recordingOwnerRef.current : null;
+  const replay = useLiveReplay(currentCapture, lines, onToast);
+  const [recentDelay, setRecentDelay] = useState<number|null>(null);
+  React.useLayoutEffect(() => { setRecentDelay(null); }, [currentCapture]);
+  const receivePartial = React.useEffectEvent((evt: HearingTask & {text: string}) => {
+    if (belongsTo(currentCapture, evt)) setPartial(evt.text.trim());
+  });
+  React.useLayoutEffect(() => { setPartial(''); }, [currentCapture]);
 
   const persistBackground = (update: TranscriptUpdate) => {
     void withHearingLock(update.caseId, update.proceedingId, () => persistTranscript(update))
@@ -571,7 +816,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
 
   const considerAnswer = React.useEffectEvent((role: SpeakerRole, label: string, text: string, time: string) => {
     if (!autoSuggestRef.current || !autoSuggest) return;
-    const result = hearingQuestion(role, label, text, ourRole, ourParty, opposingParty);
+    const result = hearingQuestion(role, label, text, ourRole, ourParty, opposingParty, profile);
     if (result === 'judge' || result === 'inferred') {
       void triggerAnswerRef.current(text, label, time, result);
     } else {
@@ -585,6 +830,8 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
+    let unlistenProgress: (() => void) | null = null;
+    let unlistenPartial: (() => void) | null = null;
     let unlistenUtt: (() => void) | null = null;
     let unlistenMic: (() => void) | null = null;
     let unlistenDevice: (() => void) | null = null;
@@ -609,30 +856,27 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             const targetSessionId =
               res.sessionId || owner?.sessionId || activeSessionIdRef.current;
 
-            const newLine: Utterance = {
-              id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              clusterId: res.clusterId,
-              recordingId: res.taskId ?? undefined,
-              role: mapLegacyRole(res.speakerRole),
-              speaker: normalizeSpeakerDisplay(res.speakerLabel),
-              matchReason: res.matchReason,
-              text: res.text,
-              time: res.time,
+            const source = lastCapture.current;
+            if (source && source.taskId === res.taskId && (
+              source.caseId !== targetCaseId || source.proceedingId !== targetProcId || source.sessionId !== targetSessionId
+            )) return;
+            const targetProfile = hearingProfilesByScope.current.get(JSON.stringify([targetCaseId, targetProcId, targetSessionId]));
+            const rawLine = {
+              ...transcriptLine(res, 'u-' + crypto.randomUUID(), targetProfile),
+              recordingId: source && source.taskId === res.taskId ? source.recordingId : crypto.randomUUID(),
               updatedAtMs: Date.now(),
             };
-
+            const addressed = belongsTo(source, res);
+            const single = addressed ? source?.singleSpeaker : undefined;
+            const newLine = single
+              ? asSingleSpeaker(rawLine, single, sessionsRef.current.find(s => s.id === targetSessionId)?.lines ?? [])
+              : rawLine;
             const editing = activeEdit.current;
             const applyToLines = (prev: Utterance[]) => {
-              let next = prev;
-              if (res.relabelCluster) {
-                const [cid, newLbl, newRl] = res.relabelCluster;
-                const disp = normalizeSpeakerDisplay(newLbl);
-                const mappedRole = mapLegacyRole(newRl);
-                next = prev.map((u) =>
-                  u.clusterId === cid && u.matchReason !== '人工更正' ? { ...u, speaker: disp, role: mappedRole } : u
-                );
-              }
-              return mergeOrAppendUtterance(next, newLine, editing);
+              if (single) return [...prev, asSingleSpeaker(rawLine, single, prev)];
+              const relabeled = applyRelabel(prev, res, targetProfile);
+              const corrected = addressed ? backfillVoice(relabeled, newLine, res.backfillClusters) : relabeled;
+              return mergeOrAppendUtterance(corrected, newLine, editing);
             };
 
             // Strict Case & Proceeding Isolation: if user switched to another case/proceeding,
@@ -648,22 +892,37 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             }
 
             if (owner && owner.taskId === res.taskId && targetSessionId === activeSessionIdRef.current) {
-              lastRoleRef.current = res.speakerRole;
-              lastTextRef.current = res.text;
+              if (typeof res.recognitionDelayMs === 'number' && Number.isFinite(res.recognitionDelayMs)) {
+                setRecentDelay(Math.max(0,res.recognitionDelayMs));
+              }
+              lastRoleRef.current = reviewLabel(newLine) ? '' : newLine.role;
+              lastTextRef.current = reviewLabel(newLine) ? '' : res.text;
             }
+            replay.register(res, newLine);
             appendNative(applyToLines, targetSessionId);
             // Auto-trigger instant answer suggestion when Judge/Arbitrator asks our side!
-            if (targetSessionId === activeSessionIdRef.current && owner != null && owner.taskId === res.taskId) {
-              considerAnswer(mapLegacyRole(res.speakerRole), res.speakerLabel, res.text, res.time);
+            if (addressed && !reviewLabel(newLine) && targetSessionId === activeSessionIdRef.current && owner != null && owner.taskId === res.taskId) {
+              considerAnswer(newLine.role, newLine.speaker, newLine.text, newLine.time);
             }
             if (targetSessionId !== activeSessionIdRef.current || owner?.taskId !== res.taskId) return;
             window.setTimeout(() => {
               if (targetSessionId !== activeSessionIdRef.current || recordingOwnerRef.current !== owner) return;
+              const reviewing = lastReview.current && reviewButtons.current.get(lastReview.current) === document.activeElement;
+              if (reviewing || activeEdit.current || speakerEditor.current) return;
               transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
             }, 50);
           }
         );
         if (disposed) return unlistenUtt();
+        unlistenPartial = await listen<HearingTask & {text: string}>(
+          'clearfolio://hearing-partial', ({payload}) => receivePartial(payload)
+        );
+        if (disposed) return unlistenPartial();
+        unlistenProgress = await listen<HearingProgress>('clearfolio://hearing-progress', ({payload}) => {
+          if (!belongsTo(lastCapture.current, payload)) return;
+          setProgress(prev => prev?.finished && prev.taskId === payload.taskId ? prev : payload);
+        });
+        if (disposed) return unlistenProgress();
         unlistenMic = await listen<{ elapsedSec: number; level: number; taskId: string | null }>(
           'clearfolio://mic-level',
           (ev) => {
@@ -693,9 +952,13 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               if (taskId === recordingOwnerRef.current?.taskId) setRecognition(reason);
               return;
             }
-            if (activeEngine === 'warning' || activeEngine === 'overloaded') {
-              if (taskId === lastTask.current) reportError(reason);
-              else onToast('上一场录音存在未转写片段，请核对笔录');
+            if (activeEngine === 'warning' || activeEngine === 'overloaded' || activeEngine === 'local-gap') {
+              const source = lastCapture.current;
+              if (source && taskId === source.taskId && source.caseId === currentCaseIdRef.current &&
+                  source.proceedingId === currentProceedingIdRef.current && source.sessionId === activeSessionIdRef.current) {
+                setFallbackNotice(prev => prev ? prev + '\n' + reason : reason);
+                onToast(reason);
+              } else onToast('上一场录音存在未转写片段，请核对笔录');
               return;
             }
             if (recordingOwnerRef.current?.taskId !== taskId) return;
@@ -719,6 +982,8 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     return () => {
       disposed = true;
       if (unlistenUtt) unlistenUtt();
+      if (unlistenPartial) unlistenPartial();
+      if (unlistenProgress) unlistenProgress();
       if (unlistenMic) unlistenMic();
       if (unlistenDevice) unlistenDevice();
       if (unlistenFallback) unlistenFallback();
@@ -816,6 +1081,11 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       onToast('采音任务尚未结束，请停止采音后再删除场次');
       return;
     }
+    if (progress && !progress.finished && sid === progress.sessionId &&
+        caseId === progress.caseId && proceedingId === progress.proceedingId) {
+      onToast('本场笔录还在整理，请完成后再删除。');
+      return;
+    }
     if (sid === importSession.current || sid === pendingImport?.sessionId) {
       onToast('请先完成该场次的转写保存');
       return;
@@ -866,7 +1136,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     lastRoleRef.current = inferredRole;
     lastTextRef.current = trimmed;
     setNewText('');
-    const answer = hearingQuestion(inferredRole, dispSpeaker, trimmed, ourRole, ourParty, opposingParty);
+    const answer = hearingQuestion(inferredRole, dispSpeaker, trimmed, ourRole, ourParty, opposingParty, profile);
     if (autoSuggest && (answer === 'judge' || answer === 'inferred')) {
       void triggerAnswerSuggestion(trimmed, dispSpeaker, ts, answer);
     }
@@ -886,7 +1156,6 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     window.addEventListener('pointerdown', close);
     return () => window.removeEventListener('pointerdown', close);
   }, []);
-  const [phase, setPhase] = useState<'idle' | 'authorizing' | 'starting' | 'switching' | 'stopping'>('idle');
   const pending = phase === 'authorizing' || phase === 'starting';
   const [liveEngine, setLiveEngine] = useState<'local' | 'connecting' | 'tingwu' | 'xfyun' | null>(null);
   const taskStatus = useRef<'local' | 'connecting' | 'tingwu' | 'xfyun' | null>(null);
@@ -894,6 +1163,10 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     taskStatus.current = engine;
     setLiveEngine(engine);
   };
+  const cloudSelected = hearingAsrEngine !== 'local' && cloudAsrConfigured;
+  React.useLayoutEffect(() => {
+    if (cloudSelected) { setSingleSpeaker(false); setSpeakerName(''); }
+  }, [cloudSelected]);
   const engineLabel = liveEngine === 'local' ? '本机离线识别'
     : liveEngine === 'tingwu' ? '阿里云通义听悟'
     : liveEngine === 'xfyun' ? '科大讯飞' : liveEngine === 'connecting' ? '正在连接云端' : '未启动';
@@ -903,7 +1176,6 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   }, [ownerKey, recording]);
   const latestOwner = useRef(ownerKey);
   latestOwner.current = ownerKey;
-  const lastTask = useRef<string | null>(null);
   const startEpoch = useRef(0);
   React.useLayoutEffect(() => {
     startEpoch.current++;
@@ -920,6 +1192,54 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     }
   }, [ownerKey]);
 
+  React.useLayoutEffect(() => {
+    setFallbackNotice(null);
+    if (!recordingOwnerRef.current) {
+      setInputDevice('');
+      setFarField(false);
+      setSingleSpeaker(false);
+      setSpeakerName('');
+    }
+    setTestStatus(prev => prev?.running ? {running: true, message: '正在结束上一场试音。'} : null);
+  }, [ownerKey]);
+
+  const authorizeMic = () => {
+    if (!authorization.current) {
+      authorization.current = backend.prepareHearingMic().finally(() => { authorization.current = null; });
+    }
+    return authorization.current;
+  };
+
+  const testMic = async (readback=false) => {
+    if (!isTauri() || recording || recordingOwnerRef.current || changingRecording.current ||
+        stopping.current || switching.current || testStatus?.running) return;
+    if (optionsRef.current) optionsRef.current.open = false;
+    const operation = Symbol();
+    const epoch = startEpoch.current;
+    changingRecording.current = operation;
+    const current = () => latestOwner.current === ownerKey && startEpoch.current === epoch;
+    const line='请先安静 1 秒，再读「没有收到三十万元，只收到十三万元。」';
+    setTestStatus({running: true, message: readback ? '等待麦克风授权。'+line : '等待麦克风授权。请先安静 1 秒，再说话 4 秒。'});
+    let timer:number|undefined;
+    try {
+      await authorizeMic();
+      if (!current()) return;
+      setTestStatus({running: true, message: readback ? '试读中（8 秒）· '+line : '试音中（5 秒）· 请先安静 1 秒，再说话 4 秒。'});
+      if(readback) timer=window.setTimeout(()=>{
+        if(current()) setTestStatus({running:true,message:'正在本机核对试读文字和处理耗时…'});
+      },8000);
+      const message = readback ? await backend.testHearingReadback(inputDevice || undefined,farField)
+        : await backend.testHearingMic(inputDevice || undefined);
+      if (current()) setTestStatus({running: false, message});
+    } catch (error) {
+      if (current()) setTestStatus({running: false, message: '试音失败，' + String(error)});
+    } finally {
+      window.clearTimeout(timer);
+      if (!current()) setTestStatus(null);
+      if (changingRecording.current === operation) changingRecording.current = null;
+    }
+  };
+
   const reportError = (message: string) => {
     setFallbackNotice(message);
     onToast(message);
@@ -932,10 +1252,15 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     setMicLevel(0);
     setRecognition('');
     setActiveMicName('');
+    setInputDevice('');
+    setFarField(false);
+    setSingleSpeaker(false);
+    setSpeakerName('');
   };
   const releaseCapture = async (): Promise<boolean> => {
     const owner = recordingOwnerRef.current;
     if (!owner) return !recording;
+    replay.stop();
     setPhase('stopping');
     try {
       if (isTauri()) await backend.stopHearingMicNative(owner.taskId);
@@ -1000,7 +1325,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   }, [phase, recording, engineLabel, onLiveStatus]);
 
   const handleToggleRecording = async (): Promise<boolean> => {
-    if (changingRecording.current || switching.current || stopping.current) return false;
+    if (changingRecording.current || switching.current || stopping.current || draining || testStatus?.running) return false;
     const operation = Symbol();
     changingRecording.current = operation;
     try {
@@ -1022,6 +1347,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     const taskId = 'htask-' + crypto.randomUUID();
     pendingOwner.current = taskId;
     setRecognition('');
+    setTestStatus(null);
     setPhase('authorizing');
     setFallbackNotice(null);
     const useCloud = isTauri() && hearingAsrEngine !== 'local' && cloudAsrConfigured;
@@ -1031,29 +1357,39 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       const st = await backend.getHearingEngineStatus();
       if (!stillCurrent()) return;
       setEngineStatus(st);
+      if (farField && !st.models?.some(m => m.id === 'live-zh-v1' && m.downloaded)) {
+        setFarField(false);
+        reportError('远场收音依赖的语音包已不可用。请下载「实时字幕与多人分段」，或直接重新开始普通录音。');
+        return;
+      }
+      if (inputDevice && !st.inputDevices?.includes(inputDevice)) {
+        reportError('所选麦克风已断开，请在录音选项中重新选择。');
+        return;
+      }
       if (!useCloud && !st.activeModelId) {
         onToast('请先下载本机语音模型或配置云端转写接口');
         onOpenHearingSettings?.();
         return;
       }
-      if (isTauri()) {
-        if (!authorization.current) {
-          authorization.current = backend.prepareHearingMic().finally(() => { authorization.current = null; });
-        }
-        await authorization.current;
-      }
+      if (isTauri()) await authorizeMic();
       if (!stillCurrent()) {
         if (!pendingOwner.current || pendingOwner.current === taskId) onToast('案件、场次或引擎已变化，未启动采音');
         return;
       }
       setPhase('starting');
-      lastTask.current = taskId;
-      recordingOwnerRef.current = { caseId, proceedingId, sessionId: activeSession.id, taskId };
+      setProgress(null);
+      recordingOwnerRef.current = {
+        caseId, proceedingId, sessionId: activeSession.id, taskId, recordingId: crypto.randomUUID(),
+        singleSpeaker: isTauri() && !useCloud && singleSpeaker ? normalizeSpeakerDisplay(speakerName.trim() || '发言人') : undefined,
+      };
+      lastCapture.current = recordingOwnerRef.current;
+      setSingleSpeaker(false);
+      setSpeakerName('');
       taskStatus.current = null;
       if (isTauri()) {
         await backend.startHearingMicNative(
           activeSession.id, opposingParty, caseName, ourParty, caseId, proceedingId, taskId, ourRole,
-          useCloud ? hearingAsrEngine : 'local'
+          useCloud ? hearingAsrEngine : 'local', inputDevice || undefined, farField
         );
       } else {
         // A queued chunk keeps its own context even after switching cases.
@@ -1075,33 +1411,11 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                     ourRole,
                   });
                   if (!res.skipped && res.text.trim()) {
-                    previousRole = res.speakerRole;
-                    previousText = res.text;
-                    updateActiveSessionLines((prev) => {
-                      let next = prev;
-                      if (res.relabelCluster) {
-                        const [cid, newLbl, newRl] = res.relabelCluster;
-                        const disp = normalizeSpeakerDisplay(newLbl);
-                        const mappedRole = mapLegacyRole(newRl);
-                        next = prev.map((u) =>
-                          u.clusterId === cid && u.matchReason !== '人工更正'
-                            ? { ...u, speaker: disp, role: mappedRole }
-                            : u
-                        );
-                      }
-                      return [
-                        ...next,
-                        {
-                          id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                          clusterId: res.clusterId,
-                          role: mapLegacyRole(res.speakerRole),
-                          speaker: normalizeSpeakerDisplay(res.speakerLabel),
-                          matchReason: res.matchReason,
-                          text: res.text,
-                          time: res.time,
-                        },
-                      ];
-                    }, activeSession.id);
+                    const targetProfile = hearingProfilesByScope.current.get(draftKey) ?? profile;
+                    const line = transcriptLine(res, 'u-' + crypto.randomUUID(), targetProfile);
+                    previousRole = reviewLabel(line) ? '' : res.speakerRole;
+                    previousText = reviewLabel(line) ? '' : res.text;
+                    updateActiveSessionLines(prev => [...applyRelabel(prev, res, targetProfile), line], activeSession.id);
                   }
                 } catch (e) {
                   onToast(`实时转写异常：${String(e)}`);
@@ -1126,6 +1440,8 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
     } catch (e) {
       if (pendingOwner.current === taskId) {
         resetCapture();
+        lastCapture.current = null;
+        setProgress(null);
         reportError(`无法开启麦克风：${String(e)}`);
       }
     } finally {
@@ -1195,29 +1511,16 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         onToast('未在录音中识别到有效中文语音');
         return;
       }
+      const recordingId = crypto.randomUUID();
       const ids = results.map(() => 'u-imp-' + crypto.randomUUID());
+      const targetProfile = hearingProfilesByScope.current.get(draftKey) ?? profile;
       const apply = (prev: Utterance[]) => {
         const saved = new Set(prev.map(line => line.id));
         let next = [...prev];
         for (const [index, r] of results.entries()) {
           if (saved.has(ids[index])) continue;
-          if (r.relabelCluster) {
-            const [cid, newLbl, newRl] = r.relabelCluster;
-            const disp = normalizeSpeakerDisplay(newLbl);
-            const mappedRole = mapLegacyRole(newRl);
-            next = next.map((u) =>
-              u.clusterId === cid && u.matchReason !== '人工更正' ? { ...u, speaker: disp, role: mappedRole } : u
-            );
-          }
-          next.push({
-            id: ids[index],
-            clusterId: r.clusterId,
-            role: mapLegacyRole(r.speakerRole),
-            speaker: normalizeSpeakerDisplay(r.speakerLabel),
-            matchReason: r.matchReason,
-            text: r.text,
-            time: r.time,
-          });
+          next = applyRelabel(next, r, targetProfile);
+          next.push({...transcriptLine(r, ids[index], targetProfile), recordingId});
         }
         return next;
       };
@@ -1228,6 +1531,41 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       importSession.current = null;
       setImportingAudio(false);
     }
+  };
+
+  const editLine = (line: Utterance) => {
+    if (editingTextId === line.id) return;
+    if (editingTextId && lines.some(row => row.id === editingTextId && row.text !== editTextDraft)) {
+      onToast('请先保存或取消当前文字修改。');
+      return;
+    }
+    if (reviewLabel(line)) lastReview.current = line.id;
+    setEditingTextId(line.id);
+    setEditTextDraft(line.reviewReason === '请补录原话' || unreliableText(line) ? '' : line.text);
+  };
+
+  const confirmSeparation = (line:Utterance, a:string, b:string) => {
+    if (editingTextId !== line.id || !currentCapture || line.recordingId !== currentCapture.recordingId ||
+        !a || !b || line.reviewReason !== '多人同时发言') return;
+    const parts:Utterance[] = [a,b].map((text,i)=>({
+      id:i===0?line.id:'u-'+crypto.randomUUID(),text,time:line.time,recordingId:line.recordingId,
+      role:'other',speaker:'身份待核：',clusterId:'unbound-'+crypto.randomUUID(),
+      matchReason:'重叠发言分离后人工核对',reviewReason:'发言人待核',
+      separatedTrack:i===0?1:2,originalMixedText:line.text,
+    }));
+    replay.stop();
+    updateActiveSessionLines(prev=>prev.flatMap(row=>row.id===line.id && row.text===line.text &&
+      row.reviewReason===line.reviewReason && row.matchReason!=='人工更正' ? parts : [row]));
+    setEditingTextId(null);
+  };
+
+  const saveText = (id: string) => {
+    const text = editTextDraft.trim();
+    if (!text || text === '〔未识别出文字〕') return;
+    updateActiveSessionLines(prev => prev.map(item => item.id === id
+      ? {...item, text, updatedAtMs: undefined, identityBackfilled: undefined, reviewReason: undefined, shortSpeechPending: undefined, alternativeText: undefined, additionalText: undefined, candidateSources: undefined}
+      : item));
+    setEditingTextId(null);
   };
 
   const handleCommitSpeakerRename = async (
@@ -1248,12 +1586,12 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       updateActiveSessionLines((prev) =>
         prev.map((item) =>
           item.clusterId === u.clusterId
-            ? { ...item, speaker: disp, role, matchReason: '人工更正' }
+            ? correctIdentity(item, disp, role)
             : item
         )
       );
       try {
-        await backend.relabelHearingCluster(activeSession.id, u.clusterId, clean, role);
+        if (!u.singleSpeaker) await backend.relabelHearingCluster(activeSession.id, u.clusterId, clean, role);
         onToast(`已将本场同类说话人统一更正为「${clean}」`);
       } catch {
         onToast('已修改本场笔录，但实时分人未同步，请核对后续发言');
@@ -1263,10 +1601,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         prev.map((item) =>
           item.id === u.id
             ? {
-                ...item,
-                speaker: disp,
-                role,
-                matchReason: '人工更正',
+                ...correctIdentity(item, disp, role),
                 // Detach from old cluster so future retroactive relabels won't revert this manual fix
                 clusterId: scope === 'single' ? undefined : item.clusterId,
               }
@@ -1313,6 +1648,13 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const handleSendHearingChat = async () => {
     const q = chatDraft.trim();
     if (!q || chatSending) return;
+    if (useOnDevice) {
+      if (q.length>600) { onToast('本机提问每次最多 600 字，请分开提问。'); return; }
+      alerts.ask(q);
+      setChatDraft('');
+      requestAnimationFrame(()=>alertPanel.current?.scrollIntoView({block:'start'}));
+      return;
+    }
     setChatDraft('');
     setChatSending(true);
     const turnId = `hchat-${crypto.randomUUID()}`;
@@ -1323,10 +1665,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       { id: turnId, query: q, answer: '', loading: true, time: timeStr, cites: [] },
     ]);
 
-    const recentLines = lines
-      .slice(-15)
-      .map((u) => `[${u.time}] ${u.speaker}${u.text}`)
-      .join('\n');
+    const recentLines = hearingTranscript(lines.slice(-15), 'chat');
     const composed = [
       `【庭审现场即时提问】案件：${caseName}（${ourRole}）。`,
       recentLines ? `【本场最新庭审笔录摘录】\n${recentLines}` : '',
@@ -1449,6 +1788,143 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       );
     });
 
+  const editSpeaker = (u: Utterance) => {
+    setEditingUtteranceId(u.id);
+    setEditLabel(u.speaker.replace(/[：:]+$/, ''));
+    setEditRole(u.role);
+  };
+
+  const renderSpeechText = (u: Utterance, index: number, compact: boolean, brief: boolean) => (
+    <>
+      {editingTextId === u.id ? (
+        <div
+          style={{ fontFamily: 'var(--font-sans)' }}
+          className="mt-1 flex flex-wrap items-center gap-1.5"
+        >
+          {reviewLabel(u) && (u.alternativeText || u.additionalText || unreliableText(u)) && (
+            <TranscriptChoices line={u} draft={editTextDraft} onFill={setEditTextDraft} />
+          )}
+          <input
+            ref={textEditor}
+            aria-label="核对发言文字"
+            autoFocus
+            value={editTextDraft}
+            onChange={(e) => setEditTextDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeKey(e.nativeEvent)) return;
+              if (e.key === 'Enter') {
+                saveText(u.id);
+              } else if (e.key === 'Escape') {
+                setEditingTextId(null);
+              }
+            }}
+            className="h-[28px] min-w-0 flex-1 basis-[100px] rounded-[6px] border border-[var(--accent)] bg-[var(--bg-canvas)] px-2 text-[13px] focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={!editTextDraft.trim() || editTextDraft.trim() === '〔未识别出文字〕'}
+            onClick={() => saveText(u.id)}
+            className="h-[28px] rounded-[6px] bg-[var(--accent-fill)] px-2.5 text-[11.5px] font-medium text-white"
+          >
+            保存
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditingTextId(null)}
+            className="h-[28px] rounded-[6px] px-1.5 text-[11.5px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)]"
+          >
+            取消
+          </button>
+          {currentCapture && !u.separatedTrack && reviewLabel(u) && replay.clips.has(u.id) && (
+            <HearingClipRetry key={currentCapture.taskId + u.id + replay.clips.get(u.id)!.id}
+              owner={currentCapture} clip={replay.clips.get(u.id)!} draft={editTextDraft} onFill={setEditTextDraft} />
+          )}
+          {currentCapture && u.reviewReason==='多人同时发言' && u.matchReason!=='人工更正' && (
+            <HearingSeparation key={currentCapture.taskId+u.id} owner={currentCapture}
+              clip={replay.clips.get(u.id)} stopOriginal={replay.stop}
+              onConfirm={(a,b)=>confirmSeparation(u,a,b)} />
+          )}
+          {u.separatedTrack && <span className="basis-full text-[11.5px] text-[var(--text-tertiary)]">分离第{u.separatedTrack}路 · 原混合转写　{u.originalMixedText}</span>}
+          {u.shortSpeechPending && <ShortReplyMenu draft={editTextDraft} onFill={setEditTextDraft} />}
+        </div>
+      ) : (
+        <span ref={node => { if(node) transcriptParts.current.set(u.id,node); else transcriptParts.current.delete(u.id); }}
+          tabIndex={-1} onFocus={()=>setActivePart(u.id)} onBlur={()=>setActivePart(null)}
+          title={`第 ${index + 1} 条 · ${u.time}`}
+          className={activePart === u.id ? 'bg-[var(--accent-soft)]' : undefined}>
+          {(!compact || !reviewLabel(u)) && (unreliableText(u)?<span>〔原话待核〕</span>:u.text)}
+          {reviewLabel(u) && (
+            <button type="button"
+              ref={button => {
+                if (button) reviewButtons.current.set(u.id, button);
+                else reviewButtons.current.delete(u.id);
+              }}
+              onFocus={() => { lastReview.current = u.id; }}
+              title={compact ? reviewLabel(u) + '，点击核对文字' : u.alternativeText || u.additionalText ? '对照转写候选，保存后解除标记' : '核对文字，保存后解除标记'}
+              aria-label={compact ? reviewLabel(u) + ' · ' + (unreliableText(u)?'原话待核':u.text) : undefined}
+              onClick={() => editLine(u)}
+              className={`max-w-full rounded focus:outline-2 focus:outline-[var(--accent)] bg-[var(--warning-soft)] text-[var(--warning)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)] ${compact
+                ? 'inline text-left underline decoration-dotted underline-offset-4'
+                : 'ml-1 px-1 font-sans text-[11.5px]'}`}
+            >{compact ? (unreliableText(u)?'〔原话待核〕':u.text) : reviewLabel(u)}</button>
+          )}
+        </span>
+      )}
+      {currentCapture && !u.separatedTrack && replay.clips.has(u.id) && (u.identityBackfilled || reviewLabel(u)) &&
+        (!compact || brief || editingTextId === u.id || (u.identityBackfilled && !reviewLabel(u))) && (
+        <button type="button" title="请用耳机回听，避免扬声器声音再次录入"
+          onClick={() => void replay.toggle(u.id)}
+          className="ml-1 rounded-[5px] bg-[var(--bg-subtle)] px-1.5 font-sans text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]"
+        >{replay.playing === u.id ? '停止回听' : '回听'}</button>
+      )}
+    </>
+  );
+
+  const renderSpeechActions = (u: Utterance, index: number, grouped: boolean, compact = false) => (
+    <div key={u.id} role="group" aria-label={grouped ? `第 ${index + 1} 条 · ${u.time}` : undefined}
+      className="group/part flex items-center gap-1"
+      onMouseEnter={() => grouped && setActivePart(u.id)} onMouseLeave={() => setActivePart(null)}
+      onFocus={() => grouped && setActivePart(u.id)} onBlur={() => setActivePart(null)}>
+      {grouped && (
+        <button type="button" onClick={() => editSpeaker(u)}
+          title={`更正第 ${index + 1} 条发言人 · ${u.time} · ${u.text.slice(0, 36)}`}
+          aria-label={`更正第 ${index + 1} 条发言人`}
+          className="rounded px-1 text-[11px] tabular-nums text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+          {compact ? '身份' : index + 1}
+        </button>
+      )}
+      <button
+        type="button"
+        disabled={!!reviewLabel(u)}
+        title={reviewLabel(u) ? '请先核对发言文字' : useOnDevice ? '本机拟答 · 仅使用本场已核对的笔录和本地案卷' : answerReady ? (answerLocal ? '使用本机模型拟答' : '将发言及相关案卷片段发给所选 AI 服务') : '打开 AI 模型设置'}
+        onClick={() => answerLine(u)}
+        className="whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-border)] disabled:opacity-45"
+      >
+        立即拟答
+      </button>
+      <button
+        type="button"
+        title="修改本条识别文字"
+        onClick={() => editLine(u)}
+        className={`opacity-0 transition-opacity hover:text-[var(--text-primary)] focus-visible:opacity-100 ${grouped ? 'group-hover/part:opacity-100 group-focus-within/part:opacity-100' : 'group-hover:opacity-100'}`}
+      >
+        <Pencil size={11} />
+      </button>
+      <button
+        type="button"
+        title="删除这条发言记录"
+        onClick={() =>
+          updateActiveSessionLines((prev) =>
+            prev.filter((item) => item.id !== u.id)
+          )
+        }
+        className={`opacity-0 transition-opacity hover:text-[var(--danger)] focus-visible:opacity-100 ${grouped ? 'group-hover/part:opacity-100 group-focus-within/part:opacity-100' : 'group-hover:opacity-100'}`}
+      >
+        <Trash2 size={11} />
+      </button>
+    </div>
+  );
+
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden">
       {/* Left: Multi-Hearing Sessions + Outline + QuickLook Evidence */}
@@ -1459,6 +1935,13 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             <span className="text-[12px] font-semibold text-[var(--text-primary)]">
               庭审场次（{sessions.length} 场）
             </span>
+            {(showReviewList || reviewQueue.length > 0) && (
+              <button type="button" ref={listToggle} aria-expanded={showReviewList}
+                onClick={() => setReviewScope(showReviewList ? null : draftKey)}
+                className="shrink-0 rounded-[6px] px-1.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)] aria-expanded:bg-[var(--accent-soft)] aria-expanded:text-[var(--accent)]">
+                待核清单
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void selectSession()}
@@ -1540,8 +2023,17 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                     <>
                       <div className="min-w-0 flex-1">
                         <div className="truncate">{s.title}</div>
-                        <div className="text-[10px] text-[var(--text-tertiary)]">
-                          {s.lines.length} 条记录 · {s.createdAt.slice(5, 16)}
+                        <div className="flex flex-wrap items-center gap-x-1 text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                          <span>{s.lines.length} 条记录 · {s.createdAt.slice(5, 16)}</span>
+                          {isActive && reviewQueue.length > 0 && (
+                            <button type="button" title="跳至下一条待核发言"
+                              aria-label={`本场 ${reviewQueue.length} 条待核，跳至下一条待核发言`}
+                              onClick={event => { event.stopPropagation(); jumpToReview(); }}
+                              className="flex items-center gap-0.5 rounded-[5px] bg-[var(--warning-soft)] px-1 text-[11.5px] text-[var(--warning)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+                              {reviewQueue.length} 条待核
+                              <ChevronDown size={13} aria-hidden="true" />
+                            </button>
+                          )}
                         </div>
                       </div>
                       <div
@@ -1575,6 +2067,14 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             })}
           </div>
         </div>
+
+        {showReviewList && (
+          <HearingReviewList key={draftKey} entries={reviewQueue} current={editingTextId ?? editingUtteranceId}
+            onLocate={locateReview} onClose={() => {
+              setReviewScope(null);
+              listToggle.current?.focus({preventScroll:true});
+            }} />
+        )}
 
         {/* Full Case File System Explorer for Instant In-Hearing QuickLook */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1693,9 +2193,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             <button
               type="button"
               onClick={() => {
-                const md = lines
-                  .map((l) => `- [${l.time}] **${l.speaker}**${l.text}`)
-                  .join('\n');
+                const md = hearingTranscript(lines, 'copy');
                 void copyText(md, onToast, '已复制本场笔录 Markdown 文本');
               }}
               className="flex items-center gap-1 rounded-[6px] bg-[var(--bg-subtle)] px-1.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-active)]"
@@ -1706,6 +2204,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             {lines.length > 0 && (
               <button
                 type="button"
+                disabled={processingHere && draining}
                 title="清空本场笔录内容"
                 onClick={() => {
                   updateActiveSessionLines(() => []);
@@ -1723,11 +2222,11 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         {/* Cloud fallback alert banner */}
         {fallbackNotice && (
           <div className="flex items-center justify-between gap-3 border-b border-[var(--warning)]/30 bg-[var(--warning-soft)] px-4 py-1.5 text-[11.5px] text-[var(--warning)]">
-            <span>{fallbackNotice}</span>
+            <span className="max-h-20 min-w-0 overflow-y-auto whitespace-pre-wrap tabular-nums [overflow-wrap:anywhere]">{fallbackNotice}</span>
             <button
               type="button"
               onClick={() => setFallbackNotice(null)}
-              className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
             >
               知道了
             </button>
@@ -1738,7 +2237,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         {engineStatus && !modelReady && !(hearingAsrEngine !== 'local' && cloudAsrConfigured) && (
           <div className="flex items-center justify-between gap-3 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-4 py-2 text-[12px] text-[var(--warning)]">
             <span>
-              本机已内置离线语音引擎，首次使用实时转写前需按需下载中文语音模型（约 190 MB，下载一次永久离线可用）。
+              请先下载一款 Whisper 语音转写模型。实时字幕和说话人识别可按需加装。
             </span>
             <button
               type="button"
@@ -1767,8 +2266,8 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               案件：{caseName}
               <br />
               时间：{activeSession.createdAt}　引擎：
-              {recording ? engineLabel : pending ? '等待启动' : '未在转写'}
-              （点击人名可全篇更正，悬停可删单条）
+              {recording ? engineLabel : pending ? '等待启动' : draining && processingHere ? '正在整理笔录' : '未在转写'}
+              （点击人名更正身份，点选着色文字核对原话）
             </div>
 
             {lines.length === 0 ? (
@@ -1780,52 +2279,40 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                   点击底部「录音」或顶部「导入录音转写」开始生成本场笔录
                 </div>
                 <div className="mt-2 text-[12px] leading-relaxed text-[var(--text-tertiary)]">
-                  本机按音色分人，云端转写也可配合本机声纹。请在右侧「说话人」确认身份。身份待核时可仅改此条，或点「立即拟答」。
+                  请在右侧「说话人」确认身份。身份不明时可仅改此条。标有文字待核的发言，请先核对并保存，再点「立即拟答」。
                 </div>
               </div>
             ) : (
               <div className="space-y-3.5">
-                {lines.map((u) => {
+                {speakerTurns.map((turn, turnIndex) => {
+                  const u = turn.find(line => line.id === editingUtteranceId) || turn[0];
                   const isEditing = editingUtteranceId === u.id;
+                  const compact = turn.length > 1 && turn.some(line => line.voiceContinuation || line.identityBackfilled || line.singleSpeaker);
+                  const brief = turn.length === 1 && !isEditing && editingTextId !== u.id &&
+                    compactInterjection(speakerTurns[turnIndex - 1], u);
                   const canSync = !!u.clusterId && !u.clusterId.startsWith('unbound-');
                   return (
                     <div
-                      key={u.id}
-                      style={{
-                        borderLeftColor: speakerBorderColor(u),
-                      }}
-                      className="group grid grid-cols-[minmax(0,1fr)_auto] max-xl:grid-cols-1 max-xl:gap-y-0 break-words items-baseline gap-2 border-l-[2.5px] pl-3 text-[15.5px] leading-[1.85]"
+                      key={turn[0].id}
+                      role={brief ? 'group' : undefined}
+                      aria-label={brief ? '独立短句，身份待核' : undefined}
+                      style={{borderLeftColor: brief ? 'var(--hairline-strong)' : speakerBorderColor(u)}}
+                      className={`group grid grid-cols-[minmax(0,1fr)_auto] break-words items-baseline gap-x-2 border-l-[2.5px] pl-3 ${brief
+                        ? 'font-sans text-[12.5px] leading-5 text-[var(--text-secondary)]'
+                        : 'text-[15.5px] leading-[1.85]'} ${turn.length === 1 && !brief ? 'max-xl:grid-cols-1' : ''}`}
                     >
-                      <div>
+                      <div className="min-w-0 [overflow-wrap:anywhere]">
                         {isEditing ? (
                           <div
                             style={{ fontFamily: 'var(--font-sans)' }}
                             className="mb-1.5 rounded-[9px] border border-[var(--accent)] bg-[var(--bg-canvas)] p-2.5 text-[12px] shadow-sm"
                           >
-                            <div className="mb-2 flex flex-wrap items-center gap-1">
-                              <span className="mr-1 text-[11px] text-[var(--text-tertiary)]">
-                                快捷身份：
-                              </span>
-                              {SPEAKER_PRESETS.map((p) => (
-                                <button
-                                  key={p.label}
-                                  type="button"
-                                  onClick={() => {
-                                    setEditLabel(p.label);
-                                    setEditRole(p.role);
-                                  }}
-                                  className={`rounded-[5px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                                    editLabel === p.label
-                                      ? 'bg-[var(--accent-fill)] text-white'
-                                      : 'bg-[var(--bg-paper)] text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]'
-                                  }`}
-                                >
-                                  {p.label}
-                                </button>
-                              ))}
-                            </div>
+                            <HearingSpeakerPresets {...presetProps} selected={editLabel}
+                              caption={turn.length > 1 ? `第 ${turn.indexOf(u) + 1} 条 · ${u.time}` : undefined}
+                              onSelect={p => { setEditLabel(p.label); setEditRole(p.role); }} />
                             <div className="flex flex-wrap items-center gap-1.5">
                               <input
+                                ref={speakerEditor}
                                 autoFocus
                                 value={editLabel}
                                 onChange={(e) => {
@@ -1881,11 +2368,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                                 ? `识别依据：${u.matchReason}（点击修改说话人身份）`
                                 : '点击修改说话人身份'
                             }
-                            onClick={() => {
-                              setEditingUtteranceId(u.id);
-                              setEditLabel(u.speaker.replace(/[：:]+$/, ''));
-                              setEditRole(u.role);
-                            }}
+                            onClick={() => editSpeaker(u)}
                             className="mr-1 inline-flex items-center gap-0.5 rounded-[5px] bg-[var(--bg-subtle)]/80 px-1.5 py-0.5 font-bold transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--text-primary)]"
                           >
                             <span>{u.speaker}</span>
@@ -1896,101 +2379,27 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                             />
                           </button>
                         )}
-                        {editingTextId === u.id ? (
-                          <span
-                            style={{ fontFamily: 'var(--font-sans)' }}
-                            className="mt-1 flex items-center gap-1.5"
-                          >
-                            <input
-                              autoFocus
-                              value={editTextDraft}
-                              onChange={(e) => setEditTextDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (isImeKey(e.nativeEvent)) return;
-                                if (e.key === 'Enter') {
-                                  const t = editTextDraft.trim();
-                                  if (t) {
-                                    updateActiveSessionLines((prev) =>
-                                      prev.map((item) =>
-                                        item.id === u.id ? { ...item, text: t } : item
-                                      )
-                                    );
-                                  }
-                                  setEditingTextId(null);
-                                } else if (e.key === 'Escape') {
-                                  setEditingTextId(null);
-                                }
-                              }}
-                              className="h-[28px] flex-1 rounded-[6px] border border-[var(--accent)] bg-[var(--bg-canvas)] px-2 text-[13px] focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const t = editTextDraft.trim();
-                                if (t) {
-                                  updateActiveSessionLines((prev) =>
-                                    prev.map((item) =>
-                                      item.id === u.id ? { ...item, text: t } : item
-                                    )
-                                  );
-                                }
-                                setEditingTextId(null);
-                              }}
-                              className="h-[28px] rounded-[6px] bg-[var(--accent-fill)] px-2.5 text-[11.5px] font-medium text-white"
-                            >
-                              保存
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingTextId(null)}
-                              className="h-[28px] rounded-[6px] px-1.5 text-[11.5px] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)]"
-                            >
-                              取消
-                            </button>
-                          </span>
-                        ) : (
-                          <span>{u.text}</span>
-                        )}
+                        {turn.map((line, index) => (
+                          <React.Fragment key={line.id}>
+                            {index > 0 && boundaryText(turn[index - 1], line)}
+                            {renderSpeechText(line, index, compact || brief, brief)}
+                          </React.Fragment>
+                        ))}
                       </div>
-                      <div
-                        style={{ fontFamily: 'var(--font-sans)' }}
-                        className="flex items-center gap-1.5"
-                      >
-                        <span className="tabular whitespace-nowrap text-[11px] text-[var(--text-tertiary)]">
-                          {u.time}
-                        </span>
-                        <button
-                          type="button"
-                          title={answerReady ? (answerLocal ? '使用本机模型拟答' : '将发言及相关案卷片段发给所选 AI 服务') : '打开 AI 模型设置'}
-                          onClick={() => void triggerAnswerSuggestion(u.text, u.speaker, u.time)}
-                          className="whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-border)]"
-                        >
-                          立即拟答
-                        </button>
-                        <button
-                          type="button"
-                          title="修改本条识别文字"
-                          onClick={() => {
-                            setEditingTextId(u.id);
-                            setEditTextDraft(u.text);
-                          }}
-                          className="opacity-0 transition-opacity hover:text-[var(--text-primary)] group-hover:opacity-100"
-                        >
-                          <Pencil size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          title="删除这条发言记录"
-                          onClick={() =>
-                            updateActiveSessionLines((prev) =>
-                              prev.filter((item) => item.id !== u.id)
-                            )
-                          }
-                          className="opacity-0 transition-opacity hover:text-[var(--danger)] group-hover:opacity-100"
-                        >
-                          <Trash2 size={11} />
-                        </button>
+                      <div className="flex items-center gap-1.5 font-sans">
+                        <time className="tabular-nums whitespace-nowrap text-[11px] text-[var(--text-tertiary)]">
+                          {turn[0].time}
+                        </time>
+                        {turn.length === 1 && renderSpeechActions(turn[0], 0, false)}
                       </div>
+                      {turn.length > 1 && (
+                        <div className="col-span-full flex flex-wrap items-center gap-x-2 gap-y-0.5 font-sans">
+                          {compact ? (
+                            <VoiceTurnActions turn={turn} editingId={editingTextId || editingUtteranceId}
+                              renderActions={renderSpeechActions} onHighlight={setActivePart} />
+                          ) : turn.map((line, index) => renderSpeechActions(line, index, true))}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -2000,15 +2409,31 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
           </div>
         </div>
 
+        {processingHere && progress && (draining || progress.pending > 0) && (
+          <div role="status" className="shrink-0 border-t border-[var(--hairline)] bg-[var(--bg-paper)] px-4 py-1.5 text-[11.5px] tabular-nums text-[var(--text-secondary)]">
+            {draining ? '已停止采音，笔录整理中' : '本机转写中'}
+            {progress.pending > 0 && ' · 还有 ' + progress.pending + ' 段待处理'}
+            {draining && '，请勿关闭窗口。'}
+          </div>
+        )}
+        {currentCapture && partial && (
+          <div ref={captionRef} className="flex max-h-20 shrink-0 items-baseline gap-2 overflow-y-auto border-t border-[var(--hairline)] bg-[var(--bg-paper)] px-4 py-2 text-[13px] text-[var(--text-secondary)]">
+            <span className="shrink-0 text-[11.5px] text-[var(--text-tertiary)]">临时字幕</span>
+            <span className="min-w-0 tabular-nums [overflow-wrap:anywhere]">{partial}</span>
+          </div>
+        )}
+
         {/* Live Manual Utterance Composer (No rigid role dropdown — quick presets or 说话人 1) */}
         <div className="flex items-center gap-2 border-t border-[var(--hairline)] bg-[var(--bg-paper)] px-4 py-2">
           <input
+            list={manualSpeakersId}
             value={newSpeaker}
             onChange={(e) => setNewSpeaker(e.target.value)}
             placeholder="说话人 1"
             title="可直接输入发言人称谓，未确定时用「说话人 1」「说话人 2」"
             className="h-[30px] w-[96px] shrink-0 rounded-[7px] border border-[var(--hairline-strong)] bg-[var(--bg-sidebar-solid)] px-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:bg-[var(--bg-paper)] focus:outline-none"
           />
+          <datalist id={manualSpeakersId}>{choices.map(p => <option key={p.label} value={p.label} />)}</datalist>
           <input
             value={newText}
             onChange={(e) => setNewText(e.target.value)}
@@ -2033,7 +2458,18 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         </div>
 
         {/* Bottom Reminder & Real Local Recording Toggle */}
-        <div className="flex min-h-[44px] shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--hairline)] bg-[var(--bg-toolbar)] px-4 py-1.5 backdrop-blur-md">
+        <div className="relative flex min-h-[44px] shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--hairline)] bg-[var(--bg-toolbar)] px-4 py-1.5 backdrop-blur-md">
+          {testStatus && (
+            <div role="status" className="flex basis-full items-center justify-between gap-2 border-b border-[var(--hairline)] pb-1.5 text-[12px] tabular-nums text-[var(--text-secondary)]">
+              <span className="max-h-24 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{testStatus.message}</span>
+              {!testStatus.running && (
+                <button type="button" aria-label="关闭试音结果" onClick={() => setTestStatus(null)}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+                  <X size={14} strokeWidth={1.5} />
+                </button>
+              )}
+            </div>
+          )}
           <div
             className={`flex min-w-0 flex-[1_1_396px] items-center gap-2 rounded-[7px] px-2.5 py-1 text-[11.5px] ${
               recording
@@ -2056,12 +2492,21 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
           </div>
 
           <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+            {recordingHere && recordingOwnerRef.current?.singleSpeaker && (
+              <span className="text-[11.5px] text-[var(--text-secondary)]">单人模式</span>
+            )}
+            {currentCapture && recentDelay !== null && (
+              <span title="最近一段可辨人声结束至本机转写完成的估算时间，含排队"
+                className={`text-[11px] tabular-nums ${recentDelay>3000 ? 'text-[var(--warning)]' : 'text-[var(--text-tertiary)]'}`}>
+                上段转写 {(recentDelay/1000).toFixed(1)} 秒
+              </span>
+            )}
             {recording && recognition && (
               <span role="status" className="text-[11px] text-[var(--text-secondary)]">{recognition}</span>
             )}
             {recording && activeMicName && (
               <span
-                title={`当前采音设备：${activeMicName}（支持运行中蓝牙/外接话筒热切换）`}
+                title={(inputDevice ? '本次锁定 · ' : '跟随系统 · ') + activeMicName}
                 className="max-w-[140px] truncate rounded-[6px] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
               >
                 {activeMicName}
@@ -2078,14 +2523,103 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                 />
               </div>
             )}
-            <details ref={optionsRef} className="relative" onKeyDown={e => {
+            <details ref={optionsRef} onToggle={e => {
+              if (e.currentTarget.open && isTauri() && !recording) {
+                void backend.getHearingEngineStatus().then(status => {
+                  setEngineStatus(status);
+                  if (!status.models?.some(m => m.id === 'live-zh-v1' && m.downloaded)) setFarField(false);
+                }).catch(() => {});
+              }
+            }} onKeyDown={e => {
               if (e.key === 'Escape') e.currentTarget.open = false;
             }}>
               <summary title="录音选项" aria-label="录音选项"
                 className="flex h-7 w-7 cursor-pointer list-none items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] [&::-webkit-details-marker]:hidden">
                 <Settings size={14} strokeWidth={1.6} />
               </summary>
-              <div className="absolute bottom-9 right-0 z-20 w-44 rounded-[9px] border border-[var(--hairline)] bg-[var(--bg-paper)] p-1 text-[12px] shadow-[var(--shadow-paper)]">
+              <div className="absolute bottom-full right-4 z-20 mb-1 max-h-[50vh] w-[248px] overflow-y-auto rounded-[9px] border border-[var(--hairline)] bg-[var(--bg-overlay)] p-1 text-[12px] shadow-[var(--shadow-popover)]">
+                {isTauri() && !recording && (
+                  <div className="space-y-1.5 border-b border-[var(--hairline)] px-2 py-2">
+                    <label className="block text-[var(--text-secondary)]">
+                      本次录音麦克风
+                      <select
+                        aria-label="本次录音麦克风"
+                        value={inputDevice}
+                        disabled={phase !== 'idle' || testStatus?.running}
+                        onChange={e => { setInputDevice(e.target.value); setTestStatus(null); }}
+                        className="mt-1 h-7 w-full truncate rounded-[7px] border border-[var(--hairline-strong)] bg-[var(--bg-paper)] px-1.5 focus:border-[var(--accent)]"
+                      >
+                        <option value="">跟随系统{engineStatus?.defaultInputDevice ? ' · ' + engineStatus.defaultInputDevice : ''}</option>
+                        {inputDevice && !engineStatus?.inputDevices?.includes(inputDevice) && (
+                          <option disabled value={inputDevice}>已断开 · {inputDevice}</option>
+                        )}
+                        {engineStatus?.inputDevices?.map(name => <option key={name} value={name}>{name}</option>)}
+                      </select>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button type="button" disabled={phase !== 'idle' || testStatus?.running} onClick={()=>void testMic()}
+                        className="h-7 shrink-0 rounded-[7px] bg-[var(--bg-subtle)] px-2 text-[var(--text-primary)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)] disabled:opacity-45">试音</button>
+                      <span className="text-[11.5px] tabular-nums text-[var(--text-secondary)]">先安静 1 秒，再说话 4 秒</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button type="button" disabled={phase !== 'idle' || testStatus?.running || draining} onClick={()=>void testMic(true)}
+                        className="h-7 shrink-0 rounded-[7px] bg-[var(--bg-subtle)] px-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45">试读转写</button>
+                      <span className="text-[11.5px] text-[var(--text-secondary)]">采音 8 秒，仅本机转写，不写入笔录</span>
+                    </div>
+                  </div>
+                )}
+                {isTauri() && (
+                  <div className="space-y-1.5 border-b border-[var(--hairline)] px-2 py-2">
+                    <label className="flex cursor-pointer items-center justify-between gap-2">
+                      <span>
+                        <span className="block text-[var(--text-primary)]">单人连续发言</span>
+                        <span id="hearing-solo-description" className="block text-[11.5px] text-[var(--text-secondary)]">
+                          {recording ? '本次录音中无法更改。' : cloudSelected ? '请先选择本机转写。'
+                            : '仅限一人独自发言。只对本次录音生效，下次恢复自动分人。'}
+                        </span>
+                      </span>
+                      <input type="checkbox" aria-label="单人连续发言" aria-describedby="hearing-solo-description"
+                        checked={recording ? !!recordingOwnerRef.current?.singleSpeaker : singleSpeaker}
+                        disabled={recording || cloudSelected || phase !== 'idle' || testStatus?.running}
+                        onChange={e => { setSingleSpeaker(e.target.checked); if (!e.target.checked) setSpeakerName(''); }}
+                        className="h-4 w-4 shrink-0 accent-[var(--accent-fill)]" />
+                    </label>
+                    {singleSpeaker && !recording && (
+                      <input aria-label="本次单人发言称谓" placeholder="发言人（可自行填写称谓）" maxLength={30}
+                        disabled={phase !== 'idle' || testStatus?.running} value={speakerName}
+                        onChange={e => setSpeakerName(e.target.value)}
+                        className="h-7 w-full rounded-[7px] border border-[var(--hairline-strong)] bg-[var(--bg-paper)] px-2 text-[12px] focus:border-[var(--accent)]" />
+                    )}
+                  </div>
+                )}
+                {isTauri() && (
+                  <label className="flex cursor-pointer items-center justify-between gap-2 border-b border-[var(--hairline)] px-2 py-2">
+                    <span>
+                      <span className="block text-[var(--text-primary)]">远场收音</span>
+                      <span id="hearing-far-field-description" className="text-[11.5px] text-[var(--text-secondary)]">
+                        {!hasLivePack ? '请先下载「实时字幕与多人分段」'
+                          : recording ? '录音期间无法更改。'
+                          : '本机转写时增强远处人声，仅本次有效。'}
+                        {hasLivePack && (recording ? liveEngine !== 'local' : hearingAsrEngine !== 'local' && cloudAsrConfigured)
+                          && '不改变云端收音，切回本机后生效。'}
+                      </span>
+                    </span>
+                    <input type="checkbox" aria-label="远场收音" aria-describedby="hearing-far-field-description" checked={!!hasLivePack && farField}
+                      disabled={!hasLivePack || recording || phase !== 'idle' || testStatus?.running}
+                      onChange={e => setFarField(e.target.checked)}
+                      className="h-4 w-4 shrink-0 accent-[var(--accent-fill)]" />
+                  </label>
+                )}
+                <label className="flex cursor-pointer items-center justify-between gap-2 border-b border-[var(--hairline)] px-2 py-2">
+                  <span>
+                    <span className="block text-[var(--text-primary)]">主动提醒</span>
+                    <span id="hearing-alert-description" className="block text-[11.5px] text-[var(--text-secondary)]">
+                      只在本机分析新发言，跳过待核文字。不影响自动拟答。切换场次即关闭并清空提醒。
+                    </span>
+                  </span>
+                  <input type="checkbox" aria-label="主动提醒" aria-describedby="hearing-alert-description" checked={alerts.enabled}
+                    onChange={toggleAlerts} className="h-4 w-4 shrink-0 accent-[var(--accent-fill)]" />
+                </label>
                 {recording && liveEngine !== 'local' && (
                   <button type="button" disabled={phase !== 'idle'} onClick={() => {
                     if (optionsRef.current) optionsRef.current.open = false;
@@ -2103,10 +2637,10 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             </details>
             <button
               type="button"
-              disabled={phase !== 'idle'}
+              disabled={phase !== 'idle' || testStatus?.running || draining}
               title={recording ? '停止本场录音和转写' : '用已配置的语音引擎开始录音并实时转写'}
               onClick={handleToggleRecording}
-              className={`flex h-[26px] shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium ${
+              className={`flex h-[26px] shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 text-[12px] font-medium disabled:opacity-45 ${
                 recording
                   ? 'bg-[var(--danger)] text-white'
                   : 'bg-[var(--accent-fill)] text-white hover:bg-[var(--accent-hover)]'
@@ -2120,7 +2654,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               ) : (
                 <>
                   <Mic size={12} strokeWidth={1.6} />
-                  <span>{pending ? '正在启动…' : '录音'}</span>
+                  <span>{pending ? '正在启动…' : draining ? (processingHere ? '笔录整理中' : '上一场整理中') : '录音'}</span>
                 </>
               )}
             </button>
@@ -2157,39 +2691,100 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
           </div>
           <button
             type="button"
-            aria-pressed={autoSuggest}
+            aria-pressed={useOnDevice ? alerts.enabled : autoSuggest}
             onClick={() => {
+              if (useOnDevice) { toggleAlerts(); return; }
               if (!answerReady) { onAnswerSettings?.(); return; }
               autoSuggestRef.current = !autoSuggest;
               setAutoSuggest(!autoSuggest);
               setAnswerHint('');
             }}
-            title="仅对本场生效，独立于语音转写引擎。点击切换自动拟答。"
+            title={useOnDevice ? '开启或关闭本场主动提醒，仅在本机分析已核对的发言' : '仅对本场生效，独立于语音转写引擎。点击切换自动拟答。'}
             className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
               autoSuggest
                 ? 'bg-[var(--success-soft)] text-[var(--success)]'
                 : 'bg-[var(--bg-subtle)] text-[var(--text-tertiary)]'
             }`}
           >
-            {!answerReady ? '配置拟答模型' : autoSuggest ? '自动拟答开' : '开启自动拟答'}
+            {useOnDevice ? (alerts.enabled ? '主动提醒开' : '开启主动提醒') : !answerReady ? '配置拟答模型' : autoSuggest ? '自动拟答开' : '开启自动拟答'}
           </button>
         </div>
 
         <div className="shrink-0 space-y-0.5 border-b border-[var(--hairline)] px-3 py-2 text-[11.5px] leading-[1.5] text-[var(--text-secondary)]">
           <div className="truncate" title={voiceState}>分人 · {voiceState}</div>
-          <div className="break-words">{!answerReady ? '尚未配置可用的拟答模型' :
+          {isTauri() && answerReady && (
+            <label className="flex items-center gap-1.5">
+              <span>本场拟答</span>
+              <select aria-label="本场拟答方式" value={useOnDevice?'device':'configured'}
+                onChange={event=>{
+                  autoSuggestRef.current=false;
+                  setAutoSuggest(false);
+                  setPreferOnDevice(event.target.value==='device');
+                  setAnswerHint('');
+                }}
+                className="h-6 min-w-0 max-w-[200px] rounded-[6px] border border-[var(--hairline)] bg-[var(--bg-paper)] px-1 text-[var(--text-primary)]">
+                <option value="configured">{answerLocal?'已配置的本机接口':'已配置的联网模型'}</option>
+                <option value="device">内置本机拟答</option>
+              </select>
+            </label>
+          )}
+          <div className="break-words">{useOnDevice ? '本机提问与拟答 · Gemma 不可用时保留核对提示' : !answerReady ? '尚未配置可用的拟答模型' :
             answerLocal ? `本机接口 · ${answerModel}` : `联网拟答 · ${answerModel} · 会发送发言及相关案卷片段`}</div>
           <div role="status" className="text-[var(--text-primary)]">
             {answering ? (previews[answering.id] ? '正在生成答复 · 尚未核验' : '正在准备案卷与请求模型…')
+              : useOnDevice ? (alerts.enabled ? '本机主动提醒已开启' : '可点立即拟答 · 主动提醒未开启')
               : sessionSuggestions[0]?.failed ? '拟答未完成 · 请查看 AI 对话与拟答'
               : !autoSuggest ? '自动拟答未开启 · 可逐条立即拟答'
               : recording && !recordingHere ? '录音在其他场次 · 本场未触发'
               : answerHint || '已开启 · 等待法官提问或向我方发出的庭审指令'}
           </div>
         </div>
+        {alerts.active && (
+          <div className="shrink-0 border-b border-[var(--hairline)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
+            <div className="flex items-center gap-1.5">
+              <span className="font-medium text-[var(--text-primary)]">{alerts.enabled?'主动提醒 · 仅本机':'手动拟答 · 仅本机'}</span>
+              {alerts.items.length > 0 && (
+                <button type="button" title="查看本场提醒"
+                  onClick={() => {
+                    setRightTab('chat');
+                    requestAnimationFrame(() => alertPanel.current?.scrollIntoView({block: 'start'}));
+                  }}
+                  className="rounded bg-[var(--warning-soft)] px-1.5 py-0.5 tabular-nums text-[var(--warning)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+                  {alerts.items.length} 条未核验
+                </button>
+              )}
+              <button type="button" aria-label={alerts.enabled?'关闭主动提醒':'关闭本机拟答'} title="关闭并清空本场本机提示" onClick={alerts.close}
+                className="ml-auto rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)] active:bg-[var(--bg-active)]">
+                关闭
+              </button>
+            </div>
+            <div role="status" className="max-h-20 overflow-y-auto [overflow-wrap:anywhere]">
+              {alerts.busy && <Loader2 aria-hidden="true" size={13} className="mr-1 inline motion-safe:animate-spin" />}
+              {alerts.status}
+            </div>
+          </div>
+        )}
         {rightTab === 'chat' ? (
           <>
             <div className="flex-1 space-y-3 overflow-y-auto p-3 select-text">
+              {alerts.active && alerts.items.length > 0 && (
+                <div ref={alertPanel}>
+                  <HearingAlertsPanel alerts={alerts} onLocate={id => {
+                    const element = transcriptParts.current.get(id);
+                    if (!element) { onToast('请先结束编辑，再定位这段发言。'); return; }
+                    element.focus({preventScroll:true});
+                    element.scrollIntoView({block:'center',behavior:'instant'});
+                  }} onPreview={cite => {
+                    const matches = caseFiles.filter(file => file.kind === 'file' &&
+                      file.relPath.normalize('NFC') === cite.relPath.normalize('NFC'));
+                    if (matches.length !== 1) {
+                      onToast('无法定位这份材料，请刷新案件文件后核对出处。');
+                      return;
+                    }
+                    setQlFile({...matches[0], citationPage: cite.page ?? undefined});
+                  }} />
+                </div>
+              )}
               {/* Live Judge / Arbitrator Question -> Instant Answer Suggestions */}
               {sessionSuggestions.length > 0 && (
                 <div className="space-y-2.5">
@@ -2277,13 +2872,13 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
               )}
 
               {/* Interactive Courtroom AI Chat History */}
-              {chatTurns.length === 0 && sessionSuggestions.length === 0 ? (
+              {chatTurns.length === 0 && sessionSuggestions.length === 0 && !alerts.active ? (
                 <div className="rounded-[10px] border border-dashed border-[var(--hairline-strong)] bg-[var(--bg-paper)] p-3.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
                   <div className="font-semibold text-[var(--text-primary)]">
-                    {answerReady ? '庭审实时 AI 助手' : '请先配置 AI 模型'}
+                    {useOnDevice ? '本机庭审拟答' : answerReady ? '庭审实时 AI 助手' : '请先配置 AI 模型'}
                   </div>
                   <p className="mt-1 text-[11.5px] text-[var(--text-tertiary)]">
-                    开启本场自动拟答后，可识别法官提问和“请被告说明”等明确指令。也可对任意一句点「立即拟答」。下方提问会带入本场近期笔录和可用的案卷材料。
+                    {useOnDevice ? '点已核对发言旁的「立即拟答」，只处理这一次请求。需要持续提示时再开启本场主动提醒。下方提问也仅在本机处理。' : '开启本场自动拟答后，可识别法官提问和“请被告说明”等明确指令。也可对已核对的发言点「立即拟答」。下方提问会带入本场近期笔录和可用的案卷材料。'}
                   </p>
                 </div>
               ) : (
@@ -2349,7 +2944,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                       void handleSendHearingChat();
                     }
                   }}
-                  placeholder="结合当前庭审笔录向 AI 随时提问，按回车发送…"
+                  placeholder={useOnDevice?'在本机结合笔录与案卷提问，按回车发送…':'结合当前庭审笔录向 AI 随时提问，按回车发送…'}
                   className="max-h-[84px] min-h-[36px] flex-1 resize-none bg-transparent text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
                 />
                 <button
@@ -2437,25 +3032,8 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                     >
                       {isEd ? (
                         <div className="space-y-1.5">
-                          <div className="flex flex-wrap gap-1">
-                            {SPEAKER_PRESETS.map((p) => (
-                              <button
-                                key={p.label}
-                                type="button"
-                                onClick={() => {
-                                  setSidebarEditLabel(p.label);
-                                  setSidebarEditRole(p.role);
-                                }}
-                                className={`rounded px-1.5 py-0.5 text-[10.5px] ${
-                                  sidebarEditLabel === p.label
-                                    ? 'bg-[var(--accent-fill)] text-white'
-                                    : 'bg-[var(--bg-paper)] text-[var(--text-secondary)] hover:bg-[var(--accent-soft)]'
-                                }`}
-                              >
-                                {p.label}
-                              </button>
-                            ))}
-                          </div>
+                          <HearingSpeakerPresets {...presetProps} selected={sidebarEditLabel}
+                            onSelect={p => { setSidebarEditLabel(p.label); setSidebarEditRole(p.role); }} />
                           <div className="flex items-center gap-1">
                             <input
                               autoFocus
@@ -2482,12 +3060,12 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                                       ? item.clusterId === sp.clusterId
                                       : !item.clusterId && item.speaker.replace(/[：:]+$/, '') === sp.label;
                                     return match
-                                      ? { ...item, speaker: disp, role: sidebarEditRole, matchReason: '人工更正' }
+                                      ? correctIdentity(item, disp, sidebarEditRole)
                                       : item;
                                   })
                                 );
                                 setSidebarEditKey(null);
-                                if (sp.clusterId) {
+                                if (sp.clusterId && !sp.clusterId.startsWith('solo-')) {
                                   try {
                                     await backend.relabelHearingCluster(activeSession.id, sp.clusterId, clean, sidebarEditRole);
                                   } catch {
@@ -2540,7 +3118,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                       {!isEd && sp.clusterId && sp.role === 'other' && /^说话人\s*\d+$/.test(sp.label) && (
                         <div className="mt-1.5 flex flex-wrap gap-1">
                           {(['judge','ours','opposing'] as const).map(role => {
-                            const label = SPEAKER_PRESETS.find(p => p.role === role)?.label;
+                            const label = presets.find(p => p.role === role)?.label;
                             if (!label) return null;
                             return (
                               <button type="button" key={role}
@@ -2550,7 +3128,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
                                   if (sample) void handleCommitSpeakerRename(sample, 'cluster', label, role);
                                 }}
                                 className="rounded bg-[var(--accent-soft)] px-2 py-1 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-border)]">
-                                {label}{role === 'ours' ? ' · 我方' : role === 'opposing' ? ' · 对方' : ''}
+                                {label}
                               </button>
                             );
                           })}
@@ -2570,6 +3148,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
             <ul className="space-y-1.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
               <li>按音色分组后，点击「改身份」选择审判长、我方或对方角色。只想改单句时，请在笔录中点人名并选「仅改此条」。</li>
               <li>声纹和程序用语只能辅助判断。抢话或时间戳不全时请核对原话，不确定的片段单独保留。</li>
+              <li>录音中可用耳机回听最近 30 秒内带「回听」按钮的待核发言。停录后无法回听。文字核对前不用于拟答和庭审提问。</li>
               <li>本场开启自动拟答后，明确指向我方的程序性提问也可触发。切换转写引擎不会改变拟答设置。</li>
             </ul>
             {quickEvidenceFiles[0] && (

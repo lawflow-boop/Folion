@@ -1948,7 +1948,18 @@ fn load_case_tabular(case_id: String) -> Result<Option<String>, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                m3::hearing_alerts::shutdown(window.label(), None);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            m3::hearing_alerts::hearing_alert_model_status,
+            m3::hearing_alerts::download_hearing_alert_model,
+            m3::hearing_alerts::start_hearing_alerts,
+            m3::hearing_alerts::stop_hearing_alerts,
+            m3::hearing_alerts::hearing_alert_sources,
+            m3::hearing_alerts::infer_hearing_alert,
             get_workspace_config,
             save_workspace_config,
             list_cases,
@@ -2026,6 +2037,11 @@ pub fn run() {
             hearing::relabel_hearing_cluster,
             hearing::transcribe_imported_audio,
             hearing::record_my_voiceprint_native,
+            hearing::replay_hearing_clip,
+            hearing::retry_hearing_clip,
+            hearing::separate_hearing_clip,
+            hearing::test_hearing_mic,
+            hearing::test_hearing_readback,
             hearing::prepare_hearing_mic,
             hearing::switch_hearing_to_local,
             hearing::start_hearing_mic_native,
@@ -2043,8 +2059,13 @@ pub fn run() {
             toolkit::export_annotated_pdf,
             toolkit::get_environment_health
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Folion Beta");
+        .build(tauri::generate_context!())
+        .expect("error while building Folion Beta")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                m3::hearing_alerts::shutdown_all();
+            }
+        });
 }
 
 #[cfg(test)]

@@ -60,11 +60,15 @@ pub(super) fn prepare(samples: &[f32], pad: usize) -> Option<std::borrow::Cow<'_
 
 // Use the voiced span for identity only. Recognition still receives all samples.
 pub(super) fn voice_span(samples: &[f32]) -> &[f32] {
+    &samples[voice_range(samples)]
+}
+
+pub(super) fn voice_range(samples: &[f32]) -> std::ops::Range<usize> {
     let threshold = level(samples) * 0.12;
     let frames = samples.chunks(FRAME);
-    let Some(first) = frames.clone().position(|x| rms_energy(x) > threshold) else { return samples };
+    let Some(first) = frames.clone().position(|x| rms_energy(x) > threshold) else { return 0..samples.len() };
     let last = frames.clone().rposition(|x| rms_energy(x) > threshold).unwrap_or(first);
-    &samples[first.saturating_sub(3)*FRAME..((last+4)*FRAME).min(samples.len())]
+    first.saturating_sub(3)*FRAME..((last+4)*FRAME).min(samples.len())
 }
 
 #[test]

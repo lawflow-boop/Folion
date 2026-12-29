@@ -5,10 +5,10 @@ import math
 import struct
 import plistlib
 import subprocess
-import sys
+import argparse
 
 
-def verify(app: Path, speaker_model=None):
+def verify(app: Path, speaker_model=None, *, live=False, models_dir=None, soak=False, benchmark=False, queue_sim=False):
     config = json.loads((Path(__file__).resolve().parents[1] / "src-tauri/tauri.conf.json").read_text())
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
@@ -39,8 +39,42 @@ def verify(app: Path, speaker_model=None):
         print("Bundled speaker model inference verified", dim)
     elif subprocess.run([str(worker)], capture_output=True, timeout=10).returncode != 2:
         raise SystemExit("Speaker worker could not start")
+    if live:
+        # Load only workers and dynamic libraries from the signed application.
+        from check_live_asr import run_replay
+        runtime = worker.parent.resolve()
+        if app.resolve() not in runtime.parents:
+            raise SystemExit("ASR runtime is outside the signed bundle")
+        for binary in ("folion-live", "folion-speaker", "folion-sense", "folion-separate", "folion-whisper", "whisper-cli"):
+            if str(Path.home()).encode() in (runtime / binary).read_bytes():
+                raise SystemExit(f"Local home directory present in {binary}")
+            subprocess.run(["codesign", "--verify", "--strict", str(runtime / binary)], check=True)
+        sense_links = subprocess.check_output(["otool", "-L", str(runtime / "folion-sense")], text=True)
+        if "@loader_path/libsherpa-onnx-c-api.dylib" not in sense_links:
+            raise SystemExit("SenseVoice worker must load the bundled sherpa-onnx library")
+        links = subprocess.check_output(["otool", "-L", str(runtime / "folion-whisper")], text=True)
+        linked = {line.split(" (compatibility")[0].strip() for line in links.splitlines()[1:]}
+        required = {"@loader_path/libwhisper.1.dylib", "@loader_path/libggml.1.dylib"}
+        if not required <= linked or any(name.startswith("/opt/homebrew/") for name in linked):
+            raise SystemExit("Whisper worker must load the bundled libraries")
+        run_replay(models_dir, soak, runtime, benchmark=benchmark, queue_sim=queue_sim)
+        print("Bundled local speech and speaker inference verified")
     print(info["CFBundleIdentifier"], info["CFBundleShortVersionString"], "signature and audio input verified")
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else None)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("speaker_model", nargs="?", type=Path)
+    parser.add_argument("--live", action="store_true", help="Run synthetic speech through the signed ASR workers")
+    parser.add_argument("--models-dir", type=Path, help="Use an isolated test model directory for --live")
+    parser.add_argument("--soak", action="store_true", help="Include accelerated two-hour replay with --live")
+    parser.add_argument("--benchmark", action="store_true", help="Include paced measurements using signed workers")
+    parser.add_argument("--queue-sim", action="store_true", help="Simulate dense arrivals from the paced measurements")
+    args = parser.parse_args()
+    if (args.models_dir or args.soak or args.benchmark) and not args.live:
+        parser.error("--models-dir, --benchmark and --soak require --live")
+    if args.queue_sim and not args.benchmark:
+        parser.error("--queue-sim requires --benchmark")
+    verify(args.app, args.speaker_model, live=args.live, models_dir=args.models_dir, soak=args.soak,
+           benchmark=args.benchmark, queue_sim=args.queue_sim)

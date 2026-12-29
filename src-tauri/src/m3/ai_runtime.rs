@@ -969,6 +969,24 @@ fn build_full_case_context(
         .map(|d| d.paragraphs.iter().map(|p| p.chars().count()).sum::<usize>())
         .sum();
 
+    // Hearing requests carry their own role and question. Only include the
+    // matched passages. Paragraph numbers must never be presented as pages.
+    if scope == "hearing_fast" {
+        let passages = matched.iter().take(3).map(|(_, rel, _, idx, excerpt)| {
+            let location = crate::m2::paragraph_page(excerpt)
+                .map(|n| format!("第{n}页")).unwrap_or_else(|| format!("第{}段", idx + 1));
+            format!("《{rel}》{location}\n{excerpt}")
+        }).collect::<Vec<_>>();
+        let text = if passages.is_empty() {
+            "本案索引中未找到与发问直接相关的原文。不得补造事实、证据或页码，无法确定时请建议核对。".to_owned()
+        } else {
+            format!("【本案索引节选，须核对原件】\n{}", passages.join("\n"))
+        };
+        return ContextBuildResult {
+            text, truncated_files: vec![], omitted_files: vec![], total_case_chars, budget_chars: 6000,
+        };
+    }
+
     // 1. Case AGENTS.md metadata if present
     if let Some(cp) = case_path {
         let agents_md = expand_tilde(cp).join("AGENTS.md");
@@ -1006,39 +1024,6 @@ fn build_full_case_context(
     let mut used = 0usize;
     let mut included_rels: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut content_blocks: Vec<String> = Vec::new();
-
-    // Fast-path for live courtroom replies: ultra-compact focused context (~6,000 chars) for ~1s TTFT!
-    if scope == "hearing_fast" {
-        let mut fast_blocks: Vec<String> = Vec::new();
-        let mut fast_used = 0usize;
-        for (_, _, fname, pi, para) in matched.iter().take(12) {
-            let line = format!("- [《{}》P{}] {}", fname, pi + 1, para);
-            fast_used += line.chars().count();
-            fast_blocks.push(line);
-            if fast_used >= 5_500 {
-                break;
-            }
-        }
-        if fast_blocks.is_empty() {
-            for doc in all_docs.iter().filter(|d| !d.paragraphs.is_empty()).take(4) {
-                let excerpt: String = doc.paragraphs.join("\n").chars().take(1200).collect();
-                fast_blocks.push(format!("### 《{}》\n{}", doc.file_name, excerpt));
-            }
-        }
-        if !fast_blocks.is_empty() {
-            sections.push(format!(
-                "【与当前发问最相关的本案卷宗原文】\n{}",
-                fast_blocks.join("\n")
-            ));
-        }
-        return ContextBuildResult {
-            text: sections.join("\n\n"),
-            truncated_files: vec![],
-            omitted_files: vec![],
-            total_case_chars,
-            budget_chars: 6_000,
-        };
-    }
 
     // Priority 0: Explicitly @-mentioned or dragged-in files get FULL-TEXT priority
     for rel in mentioned_rel_paths {
@@ -1221,7 +1206,16 @@ fn run_pi_query_inner(channel: Option<&Channel<String>>, req: PiQueryReq) -> Res
         .collect();
 
     let mut matched: Vec<(usize, String, String, usize, String)> = Vec::new();
-    for doc in &search_docs {
+    if req.scope == "hearing_fast" {
+        for hit in super::hearing_sources::for_reply(&all_docs, &req.query) {
+            let excerpt = match hit.page {
+                Some(n) => format!("[第{n}页] {}", hit.snippet),
+                None => hit.snippet,
+            };
+            matched.push((1, hit.rel_path, hit.file_name, hit.para_index, excerpt));
+        }
+    }
+    for doc in search_docs.iter().filter(|_| req.scope != "hearing_fast") {
         for (pi, para) in doc.paragraphs.iter().enumerate() {
             let lower = para.to_lowercase();
             let mut score = 0usize;
@@ -2029,4 +2023,19 @@ fn gate28_model_truncation_cannot_be_reported_as_success() {
         assert!(parse_model_response(body,anthropic).is_err());
     }
     assert_eq!(parse_model_response(r#"{"choices":[{"finish_reason":"stop","message":{"content":"完整正文"}}]}"#,false).unwrap(),"完整正文");
+}
+
+#[test]
+fn hearing_context_distinguishes_index_paragraphs_from_real_pages() {
+    let input = vec![
+        (2,"模拟/甲.pdf".into(),"甲.pdf".into(),11,"[第 4 页] 模拟收款".into()),
+        (1,"模拟/乙.docx".into(),"乙.docx".into(),6,"模拟对账".into()),
+    ];
+    let context = build_full_case_context(None,&[],"hearing_fast",None,&[],&input,60_000);
+    assert!(context.text.contains("《模拟/甲.pdf》第4页"));
+    assert!(context.text.contains("《模拟/乙.docx》第7段"));
+    assert!(!context.text.contains("第12页"));
+    assert!(!context.text.contains("第7页"));
+    let none = build_full_case_context(None,&[],"hearing_fast",None,&[],&[],60_000);
+    assert!(none.text.contains("未找到"));
 }
