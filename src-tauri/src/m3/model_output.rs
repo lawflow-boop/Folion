@@ -11,15 +11,46 @@ static AUTHORITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(
     r"(?:指导性?|公报|典型)案例[:：]?\(?第?[零〇一二三四五六七八九十百千万0-9]+|(?:《[^《》]{1,120}?(?:法典|法|条例|解释|办法|规定|细则|规章|规则|决定)》|民法典|[\x{3400}-\x{9fff}]{1,24}法)第[零〇一二三四五六七八九十百千万两0-9]+条"
 ).unwrap());
 
-fn compact(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace() && !c.is_control() &&
+fn visible(c: &char) -> bool {
+    !c.is_whitespace() && !c.is_control() &&
         !matches!(c, '*' | '_' | '`' | '\u{ad}' | '\u{200b}'..='\u{200f}' |
-            '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+            '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+pub(super) fn compact(text: &str) -> String {
+    text.chars().filter(visible)
         .map(|c| match c {
             '（' => '(', '）' => ')',
             '０'..='９' => (b'0'+(c as u32 - '０' as u32) as u8) as char,
             _ => c.to_ascii_lowercase(),
         }).collect()
+}
+
+// Keep separators outside docket numbers intact so adjacent amounts cannot
+// become one number. Map normalized matches back to original byte boundaries.
+pub(super) fn without_own_dockets(text: &str, own: &[String]) -> String {
+    if own.is_empty() || !text.contains(['(', '（']) {
+        return text.to_owned();
+    }
+    let value = compact(text);
+    let offsets: Vec<_> = text.char_indices()
+        .filter(|(_, c)| visible(c))
+        .map(|(i, c)| i..i + c.len_utf8())
+        .collect();
+    let mut result = String::new();
+    let mut start = 0;
+    for hit in DOCKET.find_iter(&value) {
+        if !own.iter().any(|id| compact(id) == hit.as_str()) {
+            continue;
+        }
+        let begin = offsets[value[..hit.start()].chars().count()].start;
+        let end = offsets[value[..hit.end()].chars().count() - 1].end;
+        result.push_str(&text[start..begin]);
+        result.push(' ');
+        start = end;
+    }
+    result.push_str(&text[start..]);
+    result
 }
 
 pub(super) fn review(text: &str, own: &[String]) -> Result<(), String> {

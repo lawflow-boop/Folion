@@ -71,13 +71,25 @@ function decode(raw: string) {
         damaged = true;
         continue;
       }
+      // Older recorders could reuse IDs. Keep the first reference stable
+      // and reserve even later IDs before repairing a collision. Two windows
+      // reading the same snapshot must assign the same per-row keys.
+      const reserved = new Set(item.lines.map((row: Utterance | null) => row?.id));
+      const used = new Set<string>();
+      let serial = 0;
       const lines: Utterance[] = [];
       for (const line of item.lines) {
         if (!line || typeof line.text !== 'string' || typeof line.speaker !== 'string') {
           damaged = true;
           continue;
         }
-        lines.push({ ...line, role: mapLegacyRole(line.role) });
+        let id = line.id;
+        if (typeof id !== 'string' || !id.trim() || used.has(id)) {
+          damaged = true;
+          do { id = 'recovered-line-' + ++serial; } while (reserved.has(id));
+        }
+        used.add(id);
+        lines.push({ ...line, id, role: mapLegacyRole(line.role) });
       }
       sessions.push({ ...item, lines });
     }

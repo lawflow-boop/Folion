@@ -1170,14 +1170,20 @@ end run"#;
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("deleted");
-            let mut dest = trash_dir.join(name);
-            let mut idx = 1;
-            while dest.exists() {
-                dest = trash_dir.join(format!("{}-{}", name, idx));
-                idx += 1;
-            }
-            if case_files::exclusive(target, &dest).is_ok() {
-                return Ok("trash".into());
+            // `exclusive` already performs the atomic no-overwrite rename. Retry
+            // only on a raced name collision; real failures (cross-volume,
+            // permissions) must not fall through to silent removal.
+            for idx in 0..64u32 {
+                let dest = if idx == 0 {
+                    trash_dir.join(name)
+                } else {
+                    trash_dir.join(format!("{}-{}", name, idx))
+                };
+                match case_files::exclusive(target, &dest) {
+                    Ok(()) => return Ok("trash".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
             }
         }
     }
@@ -1791,6 +1797,122 @@ fn encode_uri_component(input: &str) -> String {
     out
 }
 
+fn authorize_workspace_item(
+    raw_path: &str,
+    block_executables: bool,
+    allow_registry_paths: bool,
+    allow_final_symlink: bool,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err("目标路径无效".into());
+    }
+    let p = expand_tilde(trimmed);
+    let sym_meta = fs::symlink_metadata(&p)
+        .map_err(|_| format!("目标文件不存在或已被移动：{}", p.display()))?;
+    // Listing a symlink's target in Finder is read-only and must still work
+    // for user-configured links such as ~/.agents/skills. Opening a symlink
+    // through a system application remains blocked.
+    if sym_meta.file_type().is_symlink() && !allow_final_symlink {
+        return Err("安全限制：不支持直接通过系统调用打开符号链接".into());
+    }
+    let canonical = p
+        .canonicalize()
+        .map_err(|e| format!("无法解析目标路径: {e}"))?;
+
+    let cfg = load_workspace_config_inner();
+    let app_dir = app_support_dir()?;
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if !cfg.root_dir.trim().is_empty() {
+        allowed_roots.push(expand_tilde(&cfg.root_dir));
+    }
+    for linked in load_linked_cases()? {
+        if !linked.trim().is_empty() {
+            allowed_roots.push(expand_tilde(&linked));
+        }
+    }
+    allowed_roots.push(app_dir.clone());
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            allowed_roots.push(PathBuf::from(home).join(".agents/skills"));
+        }
+    }
+    if allow_registry_paths {
+        if let Ok(reg) = identity_audit::read_map::<std::collections::HashMap<String, String>>(
+            &app_dir,
+            "case_registry.json",
+        ) {
+            for registered_path in reg.keys() {
+                if !registered_path.trim().is_empty() {
+                    allowed_roots.push(expand_tilde(registered_path));
+                }
+            }
+        }
+        if let Ok(conflicts) = identity_audit::load_conflicts(&app_dir) {
+            for paths in conflicts.values() {
+                for conflict_path in paths {
+                    if !conflict_path.trim().is_empty() {
+                        allowed_roots.push(expand_tilde(conflict_path));
+                    }
+                }
+            }
+        }
+    }
+
+    let in_workspace = allowed_roots
+        .into_iter()
+        .filter_map(|r| r.canonicalize().ok())
+        .any(|canon_root| canon_root.parent().is_some() && canonical.starts_with(&canon_root));
+    if !in_workspace {
+        return Err("安全限制：仅可操作当前案件工作区或应用数据目录内的文件".into());
+    }
+
+    if block_executables {
+        const BLOCKED_OPEN_EXTS: &[&str] = &[
+            "app", "bundle", "command", "tool", "terminal", "workflow", "action",
+            "pkg", "mpkg", "dmg", "scpt", "scptd", "applescript", "osa",
+            "sh", "zsh", "bash", "csh", "ksh", "py", "rb", "pl", "js",
+            "kext", "plugin", "prefpane", "qlgenerator", "xpc",
+        ];
+        for ancestor in canonical.ancestors() {
+            if let Some(ext) = ancestor
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            {
+                if BLOCKED_OPEN_EXTS.contains(&ext.as_str()) {
+                    return Err(format!(
+                        "安全限制：禁止直接启动可执行程序、脚本或安装包（.{ext}），请在访达中查看"
+                    ));
+                }
+            }
+        }
+        if canonical.is_file() {
+            use std::io::Read;
+            let mut magic = [0u8; 4];
+            if let Ok(mut f) = fs::File::open(&canonical) {
+                let n = f.read(&mut magic).unwrap_or(0);
+                let is_shebang = n >= 2 && &magic[..2] == b"#!";
+                let is_macho = n == 4
+                    && matches!(
+                        magic,
+                        [0xcf, 0xfa, 0xed, 0xfe]
+                            | [0xfe, 0xed, 0xfa, 0xcf]
+                            | [0xce, 0xfa, 0xed, 0xfe]
+                            | [0xfe, 0xed, 0xfa, 0xce]
+                            | [0xca, 0xfe, 0xba, 0xbe]
+                            | [0xbe, 0xba, 0xfe, 0xca]
+                    );
+                if is_shebang || is_macho {
+                    return Err("安全限制：禁止直接启动可执行二进制或脚本文件，请在访达中查看".into());
+                }
+            }
+        }
+    }
+
+    Ok(canonical)
+}
+
 #[tauri::command]
 fn open_document_popout_window(
     app: AppHandle,
@@ -1800,8 +1922,16 @@ fn open_document_popout_window(
     rel_path: String,
     readonly: bool,
 ) -> Result<String, String> {
+    if fs::symlink_metadata(expand_tilde(&file_path))
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_symlink()
+    {
+        return Err("独立阅卷窗口不支持符号链接文件".into());
+    }
+    let authorized = preview_path(&file_path)?;
     let mut hash: u64 = 14695981039346656037;
-    let identity = file_identity(&fs::metadata(expand_tilde(&file_path)).map_err(|e| e.to_string())?);
+    let identity = file_identity(&fs::metadata(&authorized).map_err(|e| e.to_string())?);
     for b in file_path.as_bytes().iter().chain(identity.as_bytes()) {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(1099511628211);
@@ -1853,12 +1983,10 @@ fn set_window_always_on_top(window: tauri::Window, on_top: bool) -> Result<(), S
 
 #[tauri::command]
 fn open_with_system_app(path: String) -> Result<(), String> {
-    let p = expand_tilde(&path);
-    if !p.exists() {
-        return Err(format!("目标文件不存在或已被移动：{}", p.display()));
-    }
-    Command::new("open")
-        .arg(&p)
+    let target = authorize_workspace_item(&path, true, false, false)?;
+    Command::new("/usr/bin/open")
+        .arg("--")
+        .arg(&target)
         .spawn()
         .map_err(|e| format!("无法调用系统应用打开文件: {e}"))?;
     Ok(())
@@ -1866,13 +1994,10 @@ fn open_with_system_app(path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn reveal_in_finder(path: String) -> Result<(), String> {
-    let p = expand_tilde(&path);
-    if !p.exists() {
-        return Err(format!("目标文件不存在或已被移动：{}", p.display()));
-    }
-    Command::new("open")
-        .arg("-R")
-        .arg(&p)
+    let target = authorize_workspace_item(&path, false, true, true)?;
+    Command::new("/usr/bin/open")
+        .args(["-R", "--"])
+        .arg(&target)
         .spawn()
         .map_err(|e| format!("无法打开 Finder: {e}"))?;
     Ok(())
@@ -1951,6 +2076,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 m3::hearing_alerts::shutdown(window.label(), None);
+                hearing::shutdown_window(window.label());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2042,6 +2168,7 @@ pub fn run() {
             hearing::separate_hearing_clip,
             hearing::test_hearing_mic,
             hearing::test_hearing_readback,
+            hearing::cancel_hearing_mic_test,
             hearing::prepare_hearing_mic,
             hearing::switch_hearing_to_local,
             hearing::start_hearing_mic_native,
@@ -2064,6 +2191,7 @@ pub fn run() {
         .run(|_, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 m3::hearing_alerts::shutdown_all();
+                hearing::shutdown_all();
             }
         });
 }
@@ -3205,5 +3333,53 @@ for line in sys.stdin:
         let slug = canonical_case_storage_key(&cid);
         let _ = fs::remove_dir_all(base_app.join("index").join(&slug));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn authorize_workspace_item_enforces_boundary_symlink_and_executable_guards() {
+        let base_app = app_support_dir().unwrap();
+        let ws = base_app.join(format!("auth-ws-{}", Uuid::new_v4()));
+        fs::create_dir_all(&ws).unwrap();
+
+        let doc = ws.join("合同.docx");
+        fs::write(&doc, b"PK\x03\x04dummy-docx").unwrap();
+        assert!(authorize_workspace_item(doc.to_str().unwrap(), true, false, false).is_ok());
+
+        let app_bundle = ws.join("Payload.app");
+        fs::create_dir_all(&app_bundle).unwrap();
+        assert!(authorize_workspace_item(app_bundle.to_str().unwrap(), true, false, false).is_err());
+        assert!(authorize_workspace_item(app_bundle.to_str().unwrap(), false, false, true).is_ok());
+
+        let cmd_script = ws.join("run.command");
+        fs::write(&cmd_script, b"echo hi").unwrap();
+        assert!(authorize_workspace_item(cmd_script.to_str().unwrap(), true, false, false).is_err());
+
+        let disguised_shebang = ws.join("说明.txt");
+        fs::write(&disguised_shebang, b"#!/bin/sh\necho pwn").unwrap();
+        assert!(authorize_workspace_item(disguised_shebang.to_str().unwrap(), true, false, false).is_err());
+
+        let disguised_macho = ws.join("附件.pdf");
+        fs::write(&disguised_macho, [0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]).unwrap();
+        assert!(authorize_workspace_item(disguised_macho.to_str().unwrap(), true, false, false).is_err());
+
+        let link = ws.join("link.docx");
+        std::os::unix::fs::symlink(&doc, &link).unwrap();
+        assert!(authorize_workspace_item(link.to_str().unwrap(), true, false, false).is_err());
+        // Finder reveal is read-only: symlinks inside allowed roots are allowed,
+        // but links pointing outside the workspace are still refused.
+        assert!(authorize_workspace_item(link.to_str().unwrap(), false, true, true).is_ok());
+        assert!(authorize_workspace_item(link.to_str().unwrap(), false, true, false).is_err());
+
+        let outside = std::env::temp_dir().join(format!("outside-folion-{}.txt", Uuid::new_v4()));
+        fs::write(&outside, b"outside").unwrap();
+        assert!(authorize_workspace_item(outside.to_str().unwrap(), false, true, true).is_err());
+        let outside_link = ws.join("outside-link.txt");
+        std::os::unix::fs::symlink(&outside, &outside_link).unwrap();
+        assert!(authorize_workspace_item(outside_link.to_str().unwrap(), false, true, true).is_err());
+        assert!(authorize_workspace_item("-a Calculator", true, false, false).is_err());
+        let _ = fs::remove_file(&outside_link);
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -10,6 +10,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/whisper_abi.h");
         println!("cargo:rerun-if-changed=resources/asr/libwhisper.1.dylib");
         println!("cargo:rerun-if-changed=resources/asr/libggml.1.dylib");
+        println!("cargo:rerun-if-changed=resources/asr/libomp.dylib");
         for (source, name, library) in [
             ("src/speaker.c", "folion-speaker", "resources/asr/libsherpa-onnx-c-api.dylib"),
             ("src/separate_worker.c", "folion-separate", "resources/asr/libonnxruntime.dylib"),
@@ -38,10 +39,10 @@ fn main() {
                            "-change", "/opt/homebrew/opt/ggml/lib/libggml.1.dylib",
                            "@loader_path/libggml.1.dylib"])
                     .arg(&staged).status().expect("fix bundled Whisper install name").success());
-                assert!(std::process::Command::new("/usr/bin/codesign")
-                    .args(["--force", "--sign", "-", "--timestamp=none"])
-                    .arg(&staged).status().expect("sign bundled Whisper worker").success());
             }
+            assert!(std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--timestamp=none"])
+                .arg(&staged).status().expect("sign bundled ASR worker").success());
             let target = std::path::Path::new("resources/asr").join(name);
             if std::fs::read(&target).ok() != std::fs::read(&staged).ok() {
                 std::fs::copy(staged, target).expect("package ASR worker");

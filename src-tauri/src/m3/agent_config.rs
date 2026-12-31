@@ -91,12 +91,23 @@ fn own_skills_state_file() -> Result<PathBuf, String> {
     Ok(app_support_dir()?.join("skills_disabled.json"))
 }
 
+fn try_load_disabled_skills() -> Result<Vec<String>, String> {
+    let p = own_skills_state_file()?;
+    let raw = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读取技能启用状态失败: {e}")),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<String>>(&raw).map_err(|e| {
+        format!("现有技能启用状态配置（skills_disabled.json）格式损坏（{e}），为避免丢失原状态已停止覆写")
+    })
+}
+
 fn load_disabled_skills() -> Vec<String> {
-    own_skills_state_file()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-        .unwrap_or_default()
+    try_load_disabled_skills().unwrap_or_default()
 }
 
 fn save_disabled_skills(list: &[String]) -> Result<(), String> {
@@ -105,12 +116,23 @@ fn save_disabled_skills(list: &[String]) -> Result<(), String> {
     crate::m2::atomic_write_text(&p, &json).map_err(|e| format!("保存技能状态失败: {e}"))
 }
 
+fn try_load_own_mcp_servers() -> Result<Vec<McpServerConfig>, String> {
+    let p = own_mcp_file()?;
+    let raw = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读取现有 MCP 配置失败: {e}")),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<McpServerConfig>>(&raw).map_err(|e| {
+        format!("现有 MCP 配置文件（mcp.json）格式损坏（{e}），为避免覆盖原配置已停止写入")
+    })
+}
+
 pub(super) fn load_own_mcp_servers() -> Vec<McpServerConfig> {
-    own_mcp_file()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Vec<McpServerConfig>>(&s).ok())
-        .unwrap_or_default()
+    try_load_own_mcp_servers().unwrap_or_default()
 }
 
 fn persist_own_mcp_servers(list: &[McpServerConfig]) -> Result<(), String> {
@@ -122,7 +144,7 @@ fn persist_own_mcp_servers(list: &[McpServerConfig]) -> Result<(), String> {
 
 #[tauri::command]
 pub fn list_mcp_servers() -> Result<Vec<McpServerConfig>, String> {
-    Ok(load_own_mcp_servers())
+    try_load_own_mcp_servers()
 }
 
 #[tauri::command]
@@ -133,7 +155,7 @@ pub fn save_mcp_server(mut server: McpServerConfig) -> Result<Vec<McpServerConfi
     if server.id.trim().is_empty() {
         server.id = format!("mcp-{}", Uuid::new_v4().to_string().chars().take(8).collect::<String>());
     }
-    let mut list = load_own_mcp_servers();
+    let mut list = try_load_own_mcp_servers()?;
     if let Some(pos) = list.iter().position(|x| x.id == server.id) {
         list[pos] = server;
     } else {
@@ -145,7 +167,7 @@ pub fn save_mcp_server(mut server: McpServerConfig) -> Result<Vec<McpServerConfi
 
 #[tauri::command]
 pub fn delete_mcp_server(id: String) -> Result<Vec<McpServerConfig>, String> {
-    let mut list = load_own_mcp_servers();
+    let mut list = try_load_own_mcp_servers()?;
     list.retain(|x| x.id != id);
     persist_own_mcp_servers(&list)?;
     Ok(list)
@@ -167,7 +189,7 @@ pub fn import_system_mcp_servers() -> Result<Vec<McpServerConfig>, String> {
         .or_else(|| val.as_object())
         .ok_or_else(|| "MCP 配置格式不正确".to_string())?;
 
-    let mut list = load_own_mcp_servers();
+    let mut list = try_load_own_mcp_servers()?;
     for (name, cfg) in obj {
         if list.iter().any(|x| x.name == *name) {
             continue;
@@ -271,8 +293,16 @@ pub async fn test_mcp_server(server: McpServerConfig) -> Result<AiTestResult, St
                     latency_ms: 0,
                 });
             }
-            let check = Command::new("which")
+            if cmd_name.starts_with('-') {
+                return Ok(AiTestResult {
+                    ok: false,
+                    message: "命令名称不能以连字符开头".into(),
+                    latency_ms: 0,
+                });
+            }
+            let check = Command::new("/usr/bin/which")
                 .env("PATH", enriched_macos_path())
+                .arg("--")
                 .arg(cmd_name)
                 .output();
             let exists = Path::new(cmd_name).exists()
@@ -392,12 +422,12 @@ pub fn save_custom_skill(req: SaveSkillReq) -> Result<Vec<SkillItem>, String> {
     crate::m2::atomic_write_text(&md_path, &md_content)
         .map_err(|e| format!("写入技能文件失败: {e}"))?;
 
-    let mut disabled = load_disabled_skills();
+    let mut disabled = try_load_disabled_skills()?;
     disabled.retain(|x| x != &slug);
     if !req.enabled {
         disabled.push(slug);
     }
-    let _ = save_disabled_skills(&disabled);
+    save_disabled_skills(&disabled)?;
     list_own_skills_inner()
 }
 
@@ -408,19 +438,32 @@ pub fn import_skill_from_path(source_path: String) -> Result<Vec<SkillItem>, Str
         return Err("所选技能路径不存在".into());
     }
     let dir = own_skills_dir()?;
-    if src.is_symlink() { return Err("技能来源不可为符号链接".into()); }
-    let (id, files) = if src.is_dir() {
+    let read_root = if src.is_symlink() {
+        let resolved = src
+            .canonicalize()
+            .map_err(|_| "所选技能符号链接目标不存在".to_string())?;
+        if !resolved.is_dir() {
+            return Err("单文件技能来源不可为符号链接".into());
+        }
+        resolved
+    } else {
+        src.clone()
+    };
+    let (id, files) = if read_root.is_dir() {
         let mut files = Vec::new();
-        for entry in fs::read_dir(&src).map_err(|e| e.to_string())? {
+        for entry in fs::read_dir(&read_root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if kind.is_symlink() { return Err("技能文件不可为符号链接".into()); }
             if kind.is_file() { files.push((entry.path(), entry.file_name())); }
         }
-        if !src.join("SKILL.md").is_file() { return Err("所选文件夹中未找到 SKILL.md 文件".into()); }
+        let skill_md = read_root.join("SKILL.md");
+        if !fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file()) {
+            return Err("所选文件夹中未找到 SKILL.md 文件".into());
+        }
         (src.file_name(), files)
-    } else if src.is_file() && src.extension().is_some_and(|s| s.eq_ignore_ascii_case("md")) {
-        (src.file_stem(), vec![(src.clone(), "SKILL.md".into())])
+    } else if read_root.is_file() && read_root.extension().is_some_and(|s| s.eq_ignore_ascii_case("md")) {
+        (src.file_stem(), vec![(read_root, "SKILL.md".into())])
     } else {
         return Err("请选择包含 SKILL.md 的技能文件夹，或单个 .md 技能文件".into());
     };
@@ -444,7 +487,7 @@ pub fn import_skill_from_path(source_path: String) -> Result<Vec<SkillItem>, Str
 
 #[tauri::command]
 pub fn toggle_skill_enabled(id: String, enabled: bool) -> Result<Vec<SkillItem>, String> {
-    let mut disabled = load_disabled_skills();
+    let mut disabled = try_load_disabled_skills()?;
     disabled.retain(|x| x != &id);
     if !enabled {
         disabled.push(id);
@@ -455,6 +498,7 @@ pub fn toggle_skill_enabled(id: String, enabled: bool) -> Result<Vec<SkillItem>,
 
 #[tauri::command]
 pub fn delete_skill(id: String) -> Result<Vec<SkillItem>, String> {
+    let disabled_before = try_load_disabled_skills()?;
     let target = skill_target(&own_skills_dir()?, &id)?;
     if target.is_dir() && target.join("SKILL.md").is_file() {
         fs::remove_dir_all(&target).map_err(|e| format!("移除技能失败：{e}"))?;
@@ -463,9 +507,9 @@ pub fn delete_skill(id: String) -> Result<Vec<SkillItem>, String> {
     } else if target.exists() {
         return Err("选定目录不是本地技能".into());
     }
-    let mut disabled = load_disabled_skills();
+    let mut disabled = disabled_before;
     disabled.retain(|x| x != &id);
-    let _ = save_disabled_skills(&disabled);
+    save_disabled_skills(&disabled)?;
     list_own_skills_inner()
 }
 
@@ -629,6 +673,7 @@ fn scan_skills_directory(
     dir: &Path,
     source_label: &str,
     existing_skill_ids: &std::collections::HashSet<String>,
+    seen_canonical_skills: &mut std::collections::HashSet<PathBuf>,
     out_skills: &mut Vec<DiscoveredSkillItem>,
     sources_seen: &mut Vec<String>,
 ) {
@@ -644,8 +689,13 @@ fn scan_skills_directory(
             continue;
         }
         let skill_md = p.join("SKILL.md");
-        if !skill_md.exists() {
+        if !fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file()) {
             continue;
+        }
+        if let Ok(canon_md) = skill_md.canonicalize() {
+            if !seen_canonical_skills.insert(canon_md) {
+                continue;
+            }
         }
         found_any = true;
         let raw = fs::read_to_string(&skill_md).unwrap_or_default();
@@ -713,9 +763,17 @@ pub fn scan_local_agent_configs() -> Result<LocalAgentScanResult, String> {
         (h.join(".codex/skills"), "Codex CLI"),
         (h.join(".pi/agent/skills"), "Pi Agent"),
     ];
+    let mut seen_canonical_skills = std::collections::HashSet::new();
     for (p, label) in skill_candidates {
         if p.exists() {
-            scan_skills_directory(&p, label, &existing_skill_ids, &mut skills, &mut sources_seen);
+            scan_skills_directory(
+                &p,
+                label,
+                &existing_skill_ids,
+                &mut seen_canonical_skills,
+                &mut skills,
+                &mut sources_seen,
+            );
         }
     }
 
@@ -736,7 +794,7 @@ pub fn migrate_selected_agent_items(
 ) -> Result<MigrationSummary, String> {
     let mut imported_mcps = 0usize;
     if !mcps.is_empty() {
-        let mut current = load_own_mcp_servers();
+        let mut current = try_load_own_mcp_servers()?;
         for mut srv in mcps {
             if srv.name.trim().is_empty() {
                 continue;
@@ -860,6 +918,44 @@ fn skill_import_checks_companions_and_flat_markdown_is_manageable() {
     assert!(result.iter().any(|s| s.id == "fictional.md" && s.content.trim() == "已修改"));
     delete_skill("fictional.md".into()).unwrap();
     assert!(!flat.exists());
+}
+
+#[test]
+fn damaged_mcp_config_is_not_silently_overwritten_and_symlinked_skill_dir_migrates() {
+    let mcp_path = own_mcp_file().unwrap();
+    let backup = fs::read(&mcp_path).ok();
+    fs::write(&mcp_path, b"{damaged-json").unwrap();
+    let res = save_mcp_server(McpServerConfig {
+        id: "mcp-1".into(),
+        name: "demo".into(),
+        transport: "http".into(),
+        enabled: true,
+        url: "https://example.invalid/mcp".into(),
+        api_key: String::new(),
+        command: String::new(),
+        args: vec![],
+        env_text: String::new(),
+        description: String::new(),
+    });
+    assert!(res.is_err(), "corrupted mcp.json must not be silently overwritten");
+    assert_eq!(fs::read(&mcp_path).unwrap(), b"{damaged-json");
+    match backup {
+        Some(bytes) => fs::write(&mcp_path, bytes).unwrap(),
+        None => { let _ = fs::remove_file(&mcp_path); }
+    }
+
+    let tmp = app_support_dir().unwrap().join(format!("symlink-skill-{}", Uuid::new_v4()));
+    let real_dir = tmp.join("shared-skills").join("mock-legal-skill");
+    let link_parent = tmp.join("claude-skills");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::create_dir_all(&link_parent).unwrap();
+    fs::write(real_dir.join("SKILL.md"), "---\nname: 模拟迁移技能\ndescription: 示例\n---\n\n技能正文\n").unwrap();
+    let link_dir = link_parent.join("mock-legal-skill");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    let imported = import_skill_from_path(link_dir.display().to_string());
+    assert!(imported.is_ok(), "top-level symlinked skill directory should migrate cleanly: {imported:?}");
+    let _ = delete_skill("mock-legal-skill".into());
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

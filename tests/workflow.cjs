@@ -660,6 +660,20 @@ test('pending corrupt partial case',async t=>{
     const bad=list();store.set(k,'{}');return [bad,list()];
  },{k:getKey('s'),h}),[['z'],['z']]);
 });
+test('redaction blocked shows actual residuals', async t=>{
+ const page=await open(t);
+ await page.setViewportSize({width:1024,height:680});
+ await page.evaluate(async()=>{
+  const {backend}=await import('/src/lib/backend.ts');
+  backend.redactPdfFile=async()=>({blocked:true,redactedCount:0,affectedPages:[],
+   residualLocations:['第 1 页正文'],warning:'复核仍有残留，已拦截输出（第 1 页正文）。'});
+ });
+ await page.getByTitle(/^案卷实务工具箱/).click();await click(page,'PDF 不可逆涂黑脱敏');
+ await click(page,'生成不可逆脱敏版 PDF');
+ await page.getByText(/复核仍有残留/).first().waitFor();
+ assert.doesNotMatch(await page.locator('body').innerText(),/内嵌附件|附件原件/);
+ assert.equal(await page.getByText('打开核验',{exact:true}).count(),0);
+});
 test('redaction settings pending', async t=>{
  const page=await open(t);
  await page.evaluate(async()=>{
@@ -3218,6 +3232,22 @@ test('review3 manual notes stay with their hearing session', async t => {
   assert.equal((await read(page,h))[1].lines.length,0);
 });
 
+test('legacy duplicate utterance ids keep edits and removal on one row', async t=>{
+  const lines=['第一段发言','第二段发言'].map(text=>({...session.lines[0],text}));
+  const page=await open(t,{[h]:[{...session,lines}]});
+  await click(page,'庭审辅助');
+  await page.getByTitle('修改本条识别文字').last().evaluate(b=>b.click());
+  const field=page.getByLabel('核对发言文字');
+  assert.equal(await field.count(),1);
+  await field.fill('第二段已核');
+  await field.press('Enter');
+  await page.waitForFunction(k=>localStorage[k].includes('第二段已核'),h);
+  assert.deepEqual((await read(page,h))[0].lines.map(l=>l.text),['第一段发言','第二段已核']);
+  await page.getByTitle('删除这条发言记录').first().evaluate(b=>b.click());
+  await page.waitForFunction(k=>JSON.parse(localStorage[k])[0].lines.length===1,h);
+  assert.equal((await read(page,h))[0].lines[0].text,'第二段已核');
+});
+
 test('review3 a new utterance survives saving a correction to the last line', async t=>{
   const page=await open(t,{[h]:[{...session,lines:[]}]});
   await click(page,'庭审辅助');
@@ -5176,6 +5206,7 @@ test('beta4 microphone readback is local only, scoped to a single explicit test,
   await click(page,'试读转写');
   await page.waitForFunction(()=>!!window.practice);
   await click(page,'模拟二');
+  await page.waitForFunction(()=>commands.includes('cancel_hearing_mic_test'));
   await page.evaluate(()=>practice.resolve('上一场试读不得显示'));
   await page.getByText(/结束上一场试音/).waitFor({state:'hidden'});
   assert.equal(await page.getByText(/上一场试读不得显示/).count(),0);
@@ -5202,4 +5233,116 @@ test('beta4 corrupted speech text is available only for deliberate review',async
   await click(page,'保存');
   await page.getByText('有签字',{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>prompts.length),0);
+});
+
+test('beta5 hearing Q&A and suggestions pass selfCaseNumbers and surface needsConfig as incomplete',async t=>{
+  const own='（2026）示01民初88号';
+  const page=await open(t,{
+    clearfolio_demo_cfg_v1:{initialized:true,aiEngine:'api',aiBaseUrl:'http://127.0.0.1:11434/v1',aiModel:'demo',autoAnalyzeCase:false,autoOcr:false},
+    [p]:[{...first,caseNumber:own}],
+    [h]:[{...session,lines:[{id:'q1',role:'judge',speaker:'审判长：',text:'请被告说明本案款项是否到账？',time:'13:41:00'}]}],
+  });
+  await click(page,'庭审辅助');
+  await page.evaluate(async()=>{
+    window.hearingReqs=[];
+    const {backend}=await import('/src/lib/backend.ts');
+    backend.runPiQuery=async req=>{
+      window.hearingReqs.push({scope:req.scope,selfCaseNumbers:req.selfCaseNumbers});
+      if(window.hearingReqs.length===1) return {verifiedText:'就（2026）示01民初88号本案，我方未收到该笔款项。',cites:[]};
+      return {needsConfig:true,verifiedText:'请先在设置中完成 AI 接口配置。',cites:[]};
+    };
+  });
+  await page.getByRole('button',{name:'立即拟答',exact:true}).click();
+  await page.getByText(/就（2026）示01民初88号本案/).waitFor();
+  const field=page.getByPlaceholder(/结合当前庭审笔录向 AI 随时提问/);
+  await field.fill('本案案号是多少？');
+  await field.press('Enter');
+  const seen=await page.evaluate(async()=>{
+    await new Promise(r=>setTimeout(r,200));
+    return window.hearingReqs;
+  });
+  assert.equal(seen.length,2);
+  assert.ok(seen[0].selfCaseNumbers?.includes('(2026)示01民初88号'),'suggestion must pass selfCaseNumbers');
+  assert.ok(seen[1].selfCaseNumbers?.includes('(2026)示01民初88号'),'hearing chat must pass selfCaseNumbers');
+  await page.getByText(/生成未完成 · 请先在设置中完成 AI 接口配置/).waitFor();
+});
+
+test('beta5 right compare split viewer exposes annotated PDF export with previewDigest',async t=>{
+  const pdf=require('node:child_process').execFileSync('python3',['-c',`
+import fitz,sys
+doc=fitz.open()
+doc.new_page(width=400,height=520).insert_text((50,100),'Sample receipt',fontsize=14)
+sys.stdout.buffer.write(doc.tobytes())`]).toString('base64');
+  const page=await open(t);
+  await readyReader(page);
+  await page.evaluate(async()=>{
+    const {backend}=await import('/src/lib/backend.ts');
+    const [{path}]=await backend.listCases('');
+    const pdfPath=path+'/3.我方证据/0.原始材料/2026-08-15 货物签收确认单.pdf';
+    localStorage.setItem('clearfolio_annos_demo-case-1',JSON.stringify([{
+      id:'anno-right-1',filePath:pdfPath,fileName:'2026-08-15 货物签收确认单.pdf',
+      relPath:'3.我方证据/0.原始材料/2026-08-15 货物签收确认单.pdf',page:1,paraIndex:0,
+      color:'hl-yellow',quote:'签收条款',note:'核对批注',createdAt:'10:00'
+    }]));
+  });
+  await page.reload();
+  await readyReader(page);
+  await page.evaluate(async data=>{
+    const {backend}=await import('/src/lib/backend.ts');
+    const origText=backend.readFileText.bind(backend);
+    backend.readFileText=async p=>{const r=await origText(p);return p.endsWith('.pdf')?{...r,hasNativePreview:true}:r};
+    backend.readFileBinaryDataUrl=async p=>({path:p,mime:'application/pdf',previewDigest:'digest-right-1',dataUrl:'data:application/pdf;base64,'+data});
+    backend.exportAnnotatedPdf=async req=>{window.rightExported=req;return {outputPath:req.sourcePath,outputRelPath:'Folion成果输出/批注副本/模拟_批注版.pdf',writtenCount:1}};
+  },pdf);
+  await page.getByTitle(/^3.我方证据（点击进入/).click();
+  await page.getByTitle(/^0.原始材料（点击进入/).click();
+  await page.locator('[data-tree-kind="file"][data-tree-name="2026-08-15 货物签收确认单.pdf"]').click();
+  await page.getByRole('button',{name:/导出批注版 \(1\)/}).waitFor();
+  await page.getByTitle('将当前文档送到右侧证据对照区').click();
+  await page.getByTitle('关闭右侧对照区').waitFor();
+  await page.getByText(/共 1 页（原件视图）/).nth(1).waitFor();
+  assert.equal(await page.getByRole('button',{name:/导出批注版 \(1\)/}).count(),2,'both left and right compare panes must expose annotated PDF export');
+  await page.getByRole('button',{name:/导出批注版 \(1\)/}).nth(1).click();
+  await page.waitForFunction(()=>!!window.rightExported);
+  const exported=await page.evaluate(()=>window.rightExported);
+  assert.equal(exported?.previewDigest,'digest-right-1');
+});
+
+test('beta5 popout reader exposes annotated PDF export with previewDigest',async t=>{
+  const pdf=require('node:child_process').execFileSync('python3',['-c',`
+import fitz,sys
+doc=fitz.open()
+doc.new_page(width=400,height=520).insert_text((50,100),'Popout receipt',fontsize=14)
+sys.stdout.buffer.write(doc.tobytes())`]).toString('base64');
+  const context=await browser.newContext({viewport:{width:920,height:860}});
+  const page=await context.newPage();
+  t.after(()=>context.close());
+  page.setDefaultTimeout(8000);
+  await page.route('**/*',r=>r.request().url().startsWith(url)?r.continue():r.abort());
+  const casePath='/mock/261201 示例案件';
+  const relPath='3.我方证据/0.原始材料/2026-08-15 货物签收确认单.pdf';
+  const filePath=casePath+'/'+relPath;
+  await page.addInitScript(({data,filePath,relPath})=>{
+    window.__TAURI_INTERNALS__={
+      transformCallback:f=>f,
+      invoke:async(cmd,args)=>{
+        if(cmd==='load_workspace_config') return {initialized:true,theme:'light',accent:'blue'};
+        if(cmd==='read_case_tree') return [{id:relPath,name:'2026-08-15 货物签收确认单.pdf',path:filePath,relPath,kind:'file',ext:'pdf',fileIdentity:'fid-pop-1',children:[]}];
+        if(cmd==='read_file_text') return {path:filePath,name:'2026-08-15 货物签收确认单.pdf',ext:'pdf',isText:false,hasNativePreview:true,content:''};
+        if(cmd==='read_file_binary_data_url') return {path:filePath,mime:'application/pdf',previewDigest:'digest-popout-1',dataUrl:'data:application/pdf;base64,'+data};
+        if(cmd==='load_case_annotations') return JSON.stringify([{id:'a-pop-1',fileIdentity:'fid-pop-1',filePath,fileName:'2026-08-15 货物签收确认单.pdf',relPath,page:1,paraIndex:0,color:'hl-yellow',quote:'签收',note:'独立窗批注',createdAt:'10:00'}]);
+        if(cmd==='export_annotated_pdf'){window.popoutExported=args.req;return {outputPath:filePath,outputRelPath:'Folion成果输出/批注副本/签收单_批注版.pdf',writtenCount:1};}
+        return {};
+      }
+    };
+  },{data:pdf,filePath,relPath});
+  const qs=new URLSearchParams({popout:'1',caseId:'demo-case-1',filePath,fileName:'2026-08-15 货物签收确认单.pdf',relPath,fileIdentity:'fid-pop-1',readonly:'0'});
+  await page.goto(url+'?'+qs.toString());
+  const btn=page.getByRole('button',{name:/导出批注版 \(1\)/});
+  await btn.waitFor();
+  await btn.click();
+  await page.waitForFunction(()=>!!window.popoutExported);
+  const exported=await page.evaluate(()=>window.popoutExported);
+  assert.equal(exported?.casePath,casePath);
+  assert.equal(exported?.previewDigest,'digest-popout-1');
 });

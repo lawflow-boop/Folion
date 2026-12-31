@@ -633,8 +633,7 @@ fn copy_unique(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    let stem = src
-        .file_stem()
+    let stem = if is_dir { src.file_name() } else { src.file_stem() }
         .and_then(|s| s.to_str())
         .unwrap_or("item");
     let ext = if is_dir {
@@ -984,12 +983,22 @@ pub fn list_temp_files(root_dir: String) -> Result<Vec<TempFileEntry>, String> {
             if name.starts_with('.') {
                 continue;
             }
-            let kind_label = if p.is_dir() { "文件夹" } else { "文件" };
+            // `addedAt` is rendered as a timestamp by the panel. Approximate the
+            // add time with mtime — copied files keep their copy time.
+            let added_at = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| {
+                    let dt: chrono::DateTime<Local> = t.into();
+                    dt.format("%m-%d %H:%M").to_string()
+                })
+                .unwrap_or_else(|| "未知".into());
             out.push(TempFileEntry {
                 id: p.to_string_lossy().to_string(),
                 filename: if p.is_dir() { format!("{}/", name) } else { name },
                 path: p.to_string_lossy().to_string(),
-                added_at: kind_label.into(),
+                added_at,
             });
         }
     }
@@ -2930,5 +2939,38 @@ mod import_gate_tests {
         std::os::unix::fs::symlink(&other,root.join("_临时文件区")).unwrap();
         assert!(ingest_file_to_temp(root.display().to_string(),src.display().to_string()).is_err());
         assert!(!other.join("文件.txt").exists());
+    }
+    #[test]
+    fn duplicate_folder_preserves_dotted_name() {
+        let root = app_support_dir().unwrap().join("duplicate-folder-name");
+        let folder = root.join("3.我方证据");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("示例.txt"), "demo").unwrap();
+        let saved = copy_unique(&folder, &root).unwrap();
+        assert_eq!(saved, root.join("3.我方证据-1"));
+        assert_eq!(fs::read(saved.join("示例.txt")).unwrap(), b"demo");
+        let file = copy_unique(&folder.join("示例.txt"), &folder).unwrap();
+        assert_eq!(file, folder.join("示例-1.txt"));
+    }
+
+    #[test]
+    fn temp_listing_reports_timestamps_not_kind_labels() {
+        let root = app_support_dir().unwrap().join("gate28-temp-list");
+        let temp = root.join("_临时文件区");
+        fs::create_dir_all(temp.join("证据组")).unwrap();
+        fs::write(temp.join("票据.pdf"), "x").unwrap();
+        let items = list_temp_files(root.display().to_string()).unwrap();
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            // The panel renders `addedAt` as a timestamp, not a type label.
+            assert!(
+                item.added_at.len() == 11
+                    && item.added_at.as_bytes()[2] == b'-'
+                    && item.added_at.as_bytes()[8] == b':',
+                "unexpected added_at: {}",
+                item.added_at
+            );
+        }
+        assert!(items.iter().any(|i| i.filename == "证据组/"));
     }
 }

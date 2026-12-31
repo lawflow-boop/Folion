@@ -38,6 +38,12 @@ These prebuilt libraries are bundled inside the macOS (Apple Silicon) applicatio
 >
 > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+### LLVM OpenMP Runtime (`libomp`)
+- **Files**: `libomp.dylib`
+- **Source**: https://github.com/llvm/llvm-project/tree/main/openmp
+- **Copyright**: Copyright (c) The LLVM Project Contributors
+- **License**: Apache License, Version 2.0 with LLVM Exceptions (`Apache-2.0 WITH LLVM-exception`, see `LICENSE-APACHE` in this repository and https://llvm.org/LICENSE.txt)
+
 ---
 
 ## 2. Frontend Dependencies (`package.json` & `public/pdfjs/`)

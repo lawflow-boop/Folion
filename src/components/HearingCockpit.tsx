@@ -71,6 +71,7 @@ interface HearingCockpitProps {
   proceedingStage?: string;
   causeOfAction?: string;
   caseNumber?: string;
+  selfCaseNumbers?: string[];
   court?: string;
   ourRole?: string;
   ourParty?: string;
@@ -95,7 +96,8 @@ interface HearingCockpitProps {
 }
 
 function failureText(error: unknown) {
-  const message = String(error).replace(/^生成未完成[：:]/, '');
+  const raw = error instanceof Error ? error.message : String(error);
+  const message = raw.replace(/^Error:\s*/i, '').replace(/^生成未完成[：:]/, '');
   return (message.includes('尚未核验') ? '引用待核 · ' : '生成未完成 · ') + message;
 }
 
@@ -368,7 +370,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   casePath = '',
   proceedingId = 'proc-1',
   proceedingStage = '一审',
-  court, caseNumber, causeOfAction,
+  court, caseNumber, selfCaseNumbers, causeOfAction,
   ourRole = '我方为原告',
   ourParty = '',
   opposingParty = '',
@@ -416,6 +418,8 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const [farField, setFarField] = useState(false);
   const [inputDevice, setInputDevice] = useState('');
   const [testStatus, setTestStatus] = useState<{running: boolean; message: string} | null>(null);
+  const testRunningRef = useRef(false);
+  testRunningRef.current = !!testStatus?.running;
   const [progress, setProgress] = useState<HearingProgress | null>(null);
   const [partial, setPartial] = useState('');
   const captionRef = useRef<HTMLDivElement>(null);
@@ -550,6 +554,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         activeRelPath: null,
         allowPiCli: false,
         readOnlyAnalysis: true,
+        selfCaseNumbers,
         streamId: sugId,
         onDelta: delta => appendPreview(sugId, delta),
       });
@@ -607,7 +612,7 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
   const manualSpeakersId = React.useId();
   const speakerTurns = React.useMemo(() => groupHearingLines(lines), [lines]);
   const alerts = useHearingAlerts({
-    caseId, proceedingId, sessionId: activeSession.id, ourRole, ourParty, opposingParty, lines, profile,
+    caseId, proceedingId, sessionId: activeSession.id, ourRole, ourParty, opposingParty, lines, profile, selfCaseNumbers,
   });
   const alertPanel = useRef<HTMLDivElement>(null);
   const toggleAlerts = () => {
@@ -1200,6 +1205,9 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
       setSingleSpeaker(false);
       setSpeakerName('');
     }
+    if (testRunningRef.current && isTauri()) {
+      void backend.cancelHearingMicTest().catch(() => {});
+    }
     setTestStatus(prev => prev?.running ? {running: true, message: '正在结束上一场试音。'} : null);
   }, [ownerKey]);
 
@@ -1684,9 +1692,11 @@ export const HearingCockpit: React.FC<HearingCockpitProps> = ({
         activeRelPath: null,
         allowPiCli: false,
         readOnlyAnalysis: true,
+        selfCaseNumbers,
         streamId: turnId,
         onDelta: delta => appendPreview(turnId, delta),
       });
+      if (res.needsConfig || !res.verifiedText?.trim()) throw new Error(res.verifiedText || '模型未返回答复');
       if (!streams.current.has(turnId)) return;
       setChatTurns((prev) =>
         prev.map((t) =>

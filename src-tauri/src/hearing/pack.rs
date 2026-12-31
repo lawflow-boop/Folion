@@ -130,6 +130,32 @@ fn unpack_check(dir: &Path, out: &Path) -> Result<(), String> {
     verify_check(out)
 }
 
+fn verify_by_id(dir: &Path, id: &str) -> Result<(), String> {
+    if id == ID {
+        verify(dir)
+    } else if id == SPLIT_ID {
+        verify_split(dir)
+    } else {
+        verify_check(dir)
+    }
+}
+
+fn commit_staged_pack(root: &Path, id: &str, out: &Path) -> Result<String, String> {
+    let _exclusive = super::model_lease(root, true)?;
+    let target = root.join(id);
+    match fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => return Err("语音模型目录不能是符号链接".into()),
+        Ok(_) if verify_by_id(&target, id).is_ok() => return Ok(target.display().to_string()),
+        Ok(_) => {
+            crate::move_to_user_trash_or_remove(&target)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    crate::case_files::exclusive(out, &target).map_err(|e| e.to_string())?;
+    Ok(target.display().to_string())
+}
+
 pub fn install(app: &AppHandle, root: &Path, id: &str) -> Result<String, String> {
     let (total, files) = match id {
         ID => (140236895, vec![
@@ -142,9 +168,13 @@ pub fn install(app: &AppHandle, root: &Path, id: &str) -> Result<String, String>
         _ => return Err("不支持的语音模型包".into()),
     };
     let target = root.join(id);
-    if target.exists() {
-        if id == ID { verify(&target)?; } else if id == SPLIT_ID { verify_split(&target)?; } else { verify_check(&target)?; }
-        return Ok(target.display().to_string());
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err("语音模型目录不能是符号链接".into());
+        }
+        if verify_by_id(&target, id).is_ok() {
+            return Ok(target.display().to_string());
+        }
     }
     let stage = root.join(format!(".live-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
@@ -179,11 +209,44 @@ pub fn install(app: &AppHandle, root: &Path, id: &str) -> Result<String, String>
             bytes += fs::metadata(&path).map_err(|e| e.to_string())?.len();
         }
         if id == ID { unpack(&stage, &out)?; } else if id == SPLIT_ID { verify_split(&out)?; } else { unpack_check(&stage, &out)?; }
-        crate::case_files::exclusive(&out, &target).map_err(|e| e.to_string())?;
-        Ok(target.display().to_string())
+        commit_staged_pack(root, id, &out)
     })();
     // Only the private, per-download staging area is disposable.
     let _ = fs::remove_dir_all(&stage);
     progress(if result.is_ok() { total } else { 0 }, true, result.as_ref().err().cloned());
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_replaces_damaged_pack_without_following_symlinks() {
+        let root = crate::app_support_dir().unwrap().join(format!("pack-repair-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join(SPLIT_ID);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join(SPLIT_FILE), b"corrupted").unwrap();
+        assert!(!split_info(&root).downloaded);
+
+        let stage = root.join(".stage-1");
+        let staged = stage.join(SPLIT_ID);
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join(SPLIT_FILE), b"fresh-verified-stage").unwrap();
+        commit_staged_pack(&root, SPLIT_ID, &staged).unwrap();
+        assert_eq!(fs::read(target.join(SPLIT_FILE)).unwrap(), b"fresh-verified-stage");
+
+        // Symlink target must be rejected without touching the linked folder.
+        fs::remove_dir_all(&target).unwrap();
+        let neighbor = root.join("neighbor");
+        fs::create_dir_all(&neighbor).unwrap();
+        fs::write(neighbor.join("keep.txt"), b"safe").unwrap();
+        std::os::unix::fs::symlink(&neighbor, &target).unwrap();
+        let staged2 = stage.join("second");
+        fs::create_dir_all(&staged2).unwrap();
+        assert!(commit_staged_pack(&root, SPLIT_ID, &staged2).is_err());
+        assert_eq!(fs::read(neighbor.join("keep.txt")).unwrap(), b"safe");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

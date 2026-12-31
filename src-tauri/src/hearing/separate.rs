@@ -11,15 +11,24 @@ const RATE: usize = 16_000;
 const UNCLEAR: &str = "两路声音无法可靠区分，请回听原始录音";
 
 pub(super) fn separate(binary: &Path, model: &Path, pcm: &[f32]) -> Result<[Vec<f32>; 2], String> {
-    if !(6400..=13 * RATE).contains(&pcm.len()) || pcm.iter().any(|x| !x.is_finite() || x.abs() > 1.0) {
+    if !(6400..=13 * RATE).contains(&pcm.len()) || pcm.iter().any(|x| !x.is_finite()) {
         return Err("请使用 0.4 至 13 秒的有效重叠语音片段".into());
     }
     if energy(pcm) < pcm.len() as f64 * 0.0001_f64.powi(2) {
         return Err(UNCLEAR.into());
     }
-    let tracks = decode(binary, model, pcm)
+    let peak = pcm.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+    if !peak.is_finite() || peak == 0.0 {
+        return Err(UNCLEAR.into());
+    }
+    let normalized: std::borrow::Cow<'_, [f32]> = if peak > 1.0 {
+        std::borrow::Cow::Owned(pcm.iter().map(|&v| v / peak).collect())
+    } else {
+        std::borrow::Cow::Borrowed(pcm)
+    };
+    let tracks = decode(binary, model, &normalized)
         .map_err(|_| "本机语音分离失败或超时，请回听原始录音".to_owned())?;
-    validate(pcm, tracks).ok_or_else(|| UNCLEAR.to_owned())
+    validate(&normalized, tracks).ok_or_else(|| UNCLEAR.to_owned())
 }
 
 struct Worker(Child);
@@ -155,5 +164,22 @@ mod tests {
         for pcm in [vec![0.; RATE], vec![0.1; 13 * RATE + 1], vec![f32::NAN; RATE]] {
             assert!(separate(bad,bad,&pcm).is_err());
         }
+        // Over-unity finite CoreAudio F32 peaks (> 1.0) must be normalized rather than rejected as invalid length.
+        let over_unity: Vec<f32> = (0..RATE)
+            .map(|i| (std::f32::consts::TAU * 300. * i as f32 / RATE as f32).sin() * 1.15)
+            .collect();
+        let err = separate(bad, bad, &over_unity).unwrap_err();
+        assert!(
+            !err.contains("0.4 至 13 秒"),
+            "valid-duration over-unity signal must not be rejected by amplitude gate: {err}"
+        );
+
+        let [a, b] = tones();
+        let hot_mix: Vec<f32> = a.iter().zip(&b).map(|(x, y)| (x + y) * 3.2).collect();
+        let peak = hot_mix.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(peak > 1.0);
+        let norm_mix: Vec<f32> = hot_mix.iter().map(|v| v / peak).collect();
+        let separated = validate(&norm_mix, [a, b]).expect("scaled over-unity mixture should validate");
+        assert!(separated.iter().flatten().all(|v| v.abs() <= 0.9501));
     }
 }

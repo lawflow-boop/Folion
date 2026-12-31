@@ -1740,12 +1740,16 @@ export default function App() {
                     catch (e) { showToast(String(e)); }
                   }}
                   onRevealFinder={async (node) => {
-                    await backend.revealInFinder(node.path);
-                    showToast(
-                      isTauri()
-                        ? '已在 Finder 中定位'
-                        : `本地路径：${node.path}`
-                    );
+                    try {
+                      await backend.revealInFinder(node.path);
+                      showToast(
+                        isTauri()
+                          ? '已在 Finder 中定位'
+                          : `本地路径：${node.path}`
+                      );
+                    } catch (e) {
+                      showToast(String(e));
+                    }
                   }}
                   onCopyCitation={(node) => {
                     const text = `《${node.name}》`;
@@ -2453,6 +2457,7 @@ export default function App() {
           proceedingId={activeProceeding?.id || 'proc-1'}
           proceedingStage={activeProceeding?.stage || activeCase?.stage || '一审'}
           caseNumber={selectedCase?.caseNumber}
+          selfCaseNumbers={selfCaseNumbers}
           court={selectedCase?.court}
           causeOfAction={selectedCase?.causeOfAction}
           ourRole={selectedCase?.role || ''}

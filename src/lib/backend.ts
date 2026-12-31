@@ -1511,6 +1511,7 @@ export const backend = {
         embeddedImages: opts?.embeddedImages ?? null,
         targetRelDir: opts?.targetRelDir ?? null,
         timelineEvents: opts?.timelineEvents ?? null,
+        selfCaseNumbers: opts?.selfCaseNumbers ?? [],
       });
     }
     const targetDir = opts?.targetRelDir?.trim() || '1.我方诉辩文件';
@@ -1621,6 +1622,10 @@ export const backend = {
   async testHearingMic(inputDevice?: string): Promise<string> {
     if (!isTauri()) throw new Error('请在桌面端试音');
     return invokeTauri<string>('test_hearing_mic', { inputDevice });
+  },
+
+  async cancelHearingMicTest(): Promise<void> {
+    if (isTauri()) return invokeTauri<void>('cancel_hearing_mic_test');
   },
 
   async separateHearingClip(taskId: string, caseId: string, proceedingId: string, sessionId: string, replayId: string): Promise<{text: string; audio: string}[]> {

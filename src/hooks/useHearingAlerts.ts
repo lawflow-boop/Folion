@@ -9,6 +9,7 @@ export type HearingAlert = AlertPlan & {manual?:boolean; typed?:boolean; id:stri
 type Args = {
   caseId:string; proceedingId:string; sessionId:string;
   ourRole:string; ourParty:string; opposingParty:string; lines:Utterance[]; profile?:HearingProfile;
+  selfCaseNumbers?:string[];
 };
 const LIFETIME = 24_000;
 // A manually requested response may need to load the local model first.
@@ -135,6 +136,7 @@ export function useHearingAlerts(args:Args) {
         scope:run.scope,requestId:job.item.id,request:{
           ourRole, ourParty, opposingParty, text:job.source.text.slice(-600), role:job.source.role,
           history:job.history, topic:job.item.typed ? '律师现场提问' : job.item.manual ? '手动拟答' : job.item.title, cites:job.item.cites,
+          selfCaseNumbers: args.selfCaseNumbers ?? [],
         },
       });
       if (valid(run, job)) {

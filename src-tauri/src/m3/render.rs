@@ -92,8 +92,45 @@ pub fn get_office_render_engine_status() -> OfficeEngineStatus {
     }
 }
 
+struct MsWordStage {
+    job_dir: PathBuf,
+    input_path: PathBuf,
+    output_pdf: PathBuf,
+}
+
+impl MsWordStage {
+    fn create(cache_dir: &Path, src: &Path) -> Result<Self, String> {
+        let ext = src
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("docx");
+        let job_dir = cache_dir.join(format!("msword_job_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&job_dir).map_err(|e| format!("创建临时转换目录失败: {e}"))?;
+        let input_path = job_dir.join(format!("preview_input.{ext}"));
+        let output_pdf = job_dir.join("preview_output.pdf");
+        if let Err(e) = fs::copy(src, &input_path) {
+            let _ = fs::remove_dir_all(&job_dir);
+            return Err(format!("复制临时预览副本失败: {e}"));
+        }
+        Ok(Self {
+            job_dir,
+            input_path,
+            output_pdf,
+        })
+    }
+}
+
+impl Drop for MsWordStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.job_dir);
+    }
+}
+
 /// Tier 2: Convert Word (.docx/.doc/.rtf) to cached PDF via local Microsoft Word when LibreOffice is absent.
-fn convert_word_via_ms_word(src: &Path, cached_pdf: &Path) -> Result<PathBuf, String> {
+/// Always passes a private staged copy rather than the user's live original so `close doc saving no`
+/// can never attach to or discard unsaved edits in an open Microsoft Word document.
+fn convert_word_via_ms_word(staged_src: &Path, dest_pdf: &Path) -> Result<PathBuf, String> {
     if !has_microsoft_word() {
         return Err("未检测到本机 Microsoft Word".into());
     }
@@ -107,17 +144,69 @@ fn convert_word_via_ms_word(src: &Path, cached_pdf: &Path) -> Result<PathBuf, St
     end tell
 end run"#;
     let out = Command::new("osascript")
-        .args(["-e", script]).arg(src).arg(cached_pdf)
+        .args(["-e", script])
+        .arg(staged_src)
+        .arg(dest_pdf)
         .output()
         .map_err(|e| format!("调用 Microsoft Word 失败: {e}"))?;
-    if out.status.success() && cached_pdf.exists() {
-        Ok(cached_pdf.to_path_buf())
+    if out.status.success() && dest_pdf.exists() {
+        Ok(dest_pdf.to_path_buf())
     } else {
         Err(format!(
             "Microsoft Word 导出失败: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_fontconfig_xml(existing_dirs: &[String]) -> String {
+    let dirs_xml: String = existing_dirs
+        .iter()
+        .map(|d| format!("  <dir>{}</dir>", xml_escape(d)))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    format!(
+        r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+{dirs_xml}
+  <cachedir>/tmp/clearfolio-fc-cache-v3</cachedir>
+
+  <!-- Standard Chinese legal document font aliases (works on any Mac with Word or Apple native fonts) -->
+  <alias><family>仿宋_GB2312</family><prefer><family>FangSong</family><family>STFangsong</family><family>Songti SC</family></prefer></alias>
+  <alias><family>FangSong_GB2312</family><prefer><family>FangSong</family><family>STFangsong</family><family>Songti SC</family></prefer></alias>
+  <alias><family>仿宋</family><prefer><family>FangSong</family><family>STFangsong</family><family>Songti SC</family></prefer></alias>
+  <alias><family>华文仿宋</family><prefer><family>STFangsong</family><family>FangSong</family></prefer></alias>
+  <alias><family>楷体_GB2312</family><prefer><family>KaiTi</family><family>STKaiti</family><family>Kaiti SC</family></prefer></alias>
+  <alias><family>KaiTi_GB2312</family><prefer><family>KaiTi</family><family>STKaiti</family><family>Kaiti SC</family></prefer></alias>
+  <alias><family>楷体</family><prefer><family>KaiTi</family><family>STKaiti</family><family>Kaiti SC</family></prefer></alias>
+  <alias><family>华文楷体</family><prefer><family>STKaiti</family><family>KaiTi</family></prefer></alias>
+  <alias><family>黑体</family><prefer><family>SimHei</family><family>STHeiti</family><family>PingFang SC</family></prefer></alias>
+  <alias><family>宋体</family><prefer><family>SimSun</family><family>Songti SC</family></prefer></alias>
+  <alias><family>方正小标宋简体</family><prefer><family>FZXiaoBiaoSong-B05S</family><family>Songti SC</family><family>SimSun</family></prefer></alias>
+  <alias><family>方正小标宋_GBK</family><prefer><family>FZXiaoBiaoSong-B05S</family><family>Songti SC</family><family>SimSun</family></prefer></alias>
+  <alias><family>微软雅黑</family><prefer><family>Microsoft YaHei</family><family>PingFang SC</family></prefer></alias>
+  <alias><family>等线</family><prefer><family>DengXian</family><family>PingFang SC</family></prefer></alias>
+</fontconfig>
+"#,
+        dirs_xml = dirs_xml
+    )
 }
 
 /// Writes a custom fontconfig file dynamically discovering ALL macOS system fonts
@@ -149,39 +238,11 @@ fn ensure_libreoffice_fontconfig() -> Option<PathBuf> {
         }
     }
 
-    let dirs_xml: String = font_dirs
+    let existing_dirs: Vec<String> = font_dirs
         .into_iter()
         .filter(|d| Path::new(d).exists())
-        .map(|d| format!("  <dir>{}</dir>", d))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let xml = format!(
-        r#"<?xml version="1.0"?>
-<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
-<fontconfig>
-{dirs_xml}
-  <cachedir>/tmp/clearfolio-fc-cache-v3</cachedir>
-
-  <!-- Standard Chinese legal document font aliases (works on any Mac with Word or Apple native fonts) -->
-  <alias><family>仿宋_GB2312</family><prefer><family>FangSong</family><family>STFangsong</family><family>Songti SC</family></prefer></alias>
-  <alias><family>FangSong_GB2312</family><prefer><family>FangSong</family><family>STFangsong</family><family>Songti SC</family></prefer></alias>
-  <alias><family>仿宋</family><prefer><family>FangSong</family><family>STFangsong</family><family>Songti SC</family></prefer></alias>
-  <alias><family>华文仿宋</family><prefer><family>STFangsong</family><family>FangSong</family></prefer></alias>
-  <alias><family>楷体_GB2312</family><prefer><family>KaiTi</family><family>STKaiti</family><family>Kaiti SC</family></prefer></alias>
-  <alias><family>KaiTi_GB2312</family><prefer><family>KaiTi</family><family>STKaiti</family><family>Kaiti SC</family></prefer></alias>
-  <alias><family>楷体</family><prefer><family>KaiTi</family><family>STKaiti</family><family>Kaiti SC</family></prefer></alias>
-  <alias><family>华文楷体</family><prefer><family>STKaiti</family><family>KaiTi</family></prefer></alias>
-  <alias><family>黑体</family><prefer><family>SimHei</family><family>STHeiti</family><family>PingFang SC</family></prefer></alias>
-  <alias><family>宋体</family><prefer><family>SimSun</family><family>Songti SC</family></prefer></alias>
-  <alias><family>方正小标宋简体</family><prefer><family>FZXiaoBiaoSong-B05S</family><family>Songti SC</family><family>SimSun</family></prefer></alias>
-  <alias><family>方正小标宋_GBK</family><prefer><family>FZXiaoBiaoSong-B05S</family><family>Songti SC</family><family>SimSun</family></prefer></alias>
-  <alias><family>微软雅黑</family><prefer><family>Microsoft YaHei</family><family>PingFang SC</family></prefer></alias>
-  <alias><family>等线</family><prefer><family>DengXian</family><family>PingFang SC</family></prefer></alias>
-</fontconfig>
-"#,
-        dirs_xml = dirs_xml
-    );
+        .collect();
+    let xml = build_fontconfig_xml(&existing_dirs);
     let _ = fs::write(&conf_path, xml);
     Some(conf_path)
 }
@@ -283,10 +344,11 @@ fn convert_office_to_cached_pdf(src: &Path, meta: &fs::Metadata) -> Result<PathB
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    if matches!(ext.as_str(), "docx" | "doc" | "rtf") {
-        let pending = cache_dir.join(format!("{}.pdf", uuid::Uuid::new_v4()));
-        if let Ok(pdf) = convert_word_via_ms_word(src, &pending) {
-            return publish(&pdf);
+    if matches!(ext.as_str(), "docx" | "doc" | "rtf") && has_microsoft_word() {
+        if let Ok(stage) = MsWordStage::create(&cache_dir, src) {
+            if let Ok(pdf) = convert_word_via_ms_word(&stage.input_path, &stage.output_pdf) {
+                return publish(&pdf);
+            }
         }
     }
 
@@ -453,5 +515,36 @@ mod revision_cache_tests {
         assert_eq!(after, render("ExampleBBB"));
         fs::write(&after, b"%PDF-1.7 interrupted").unwrap();
         assert!(read(&render("ExampleBBB")).contains("ExampleBBB"));
+    }
+
+    #[test]
+    fn msword_stage_isolates_original_and_cleans_up_on_drop() {
+        let root = app_support_dir().unwrap().join(format!("msword-stage-{}", uuid::Uuid::new_v4()));
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let original = root.join("民事起诉状.doc");
+        fs::write(&original, b"LIVE_UNSAVED_USER_DOC").unwrap();
+
+        let job_dir = {
+            let stage = MsWordStage::create(&cache, &original).unwrap();
+            assert_ne!(stage.input_path, original);
+            assert!(stage.input_path.starts_with(&cache));
+            assert_eq!(stage.input_path.extension().and_then(|s| s.to_str()), Some("doc"));
+            assert_eq!(fs::read(&stage.input_path).unwrap(), b"LIVE_UNSAVED_USER_DOC");
+            fs::write(&stage.input_path, b"MUTATED_BY_CONVERTER").unwrap();
+            fs::write(&stage.output_pdf, b"%PDF-1.4 partial").unwrap();
+            assert_eq!(fs::read(&original).unwrap(), b"LIVE_UNSAVED_USER_DOC");
+            stage.job_dir.clone()
+        };
+        assert!(!job_dir.exists(), "temporary MS Word stage dir must be removed on drop");
+        assert_eq!(fs::read(&original).unwrap(), b"LIVE_UNSAVED_USER_DOC");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fontconfig_xml_escapes_special_characters_in_paths() {
+        let xml = build_fontconfig_xml(&["/Users/A&B/Library/<Fonts>'\"dir".to_string()]);
+        assert!(xml.contains("  <dir>/Users/A&amp;B/Library/&lt;Fonts&gt;&apos;&quot;dir</dir>"));
+        assert!(!xml.contains("A&B"));
     }
 }

@@ -294,6 +294,12 @@ pub(crate) fn copy_exclusive(src: &Path, dst: &Path) -> std::io::Result<()> {
     result
 }
 
+// The case tree and Finder hide dotfiles. Preserve the user's title in
+// the document and make only the published filename visible.
+pub(crate) fn visible_output_name(name: &str) -> String {
+    if name.starts_with('.') { format!("_{name}") } else { name.to_owned() }
+}
+
 // Render in the destination filesystem, prefer atomic publication and
 // never replace a file another window (or Finder) created in the meantime.
 struct OutputStage(PathBuf);
@@ -310,14 +316,16 @@ impl OutputStage {
 
     fn publish(&self, root: &Path, name: &str) -> Result<(PathBuf, String), String> {
         let staged = self.0.join(name);
-        let stem = staged.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = staged.extension().unwrap_or_default().to_string_lossy();
+        let visible = visible_output_name(name);
+        let published = Path::new(&visible);
+        let stem = published.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = published.extension().unwrap_or_default().to_string_lossy();
         let dir = self.0.parent().ok_or("无效的输出目录")?;
         if !staged.is_file() || staged.is_symlink() || !dir.canonicalize().map_err(|e| e.to_string())?.starts_with(root) {
             return Err("输出文件或目录异常".into());
         }
         for n in 0u64.. {
-            let path = dir.join(if n == 0 { name.to_string() } else { format!("{stem}-{n}.{ext}") });
+            let path = dir.join(if n == 0 { visible.clone() } else { format!("{stem}-{n}.{ext}") });
             match fs::hard_link(&staged, &path).or_else(|err| {
                 use std::io::ErrorKind;
                 match err.kind() {
@@ -335,6 +343,18 @@ impl OutputStage {
             }
         }
         Err("版本号已用尽".into())
+    }
+}
+
+#[test]
+fn leading_dot_outputs_are_visible_and_versioned() {
+    let root = crate::app_support_dir().unwrap().canonicalize().unwrap();
+    let stage = OutputStage::new(&root, &root.join("visible-outputs")).unwrap();
+    fs::write(stage.0.join(".汇编.pdf"), b"sample").unwrap();
+    for expected in ["_.汇编.pdf", "_.汇编-1.pdf"] {
+        let (path, rel) = stage.publish(&root, ".汇编.pdf").unwrap();
+        assert_eq!(path.file_name().unwrap(), expected);
+        assert_eq!(root.join(rel), path);
     }
 }
 
@@ -683,7 +703,7 @@ fn adopt_mineru_draft_inner(case_path: String, rel_path: String, review_version:
     let safe_md_name = crate::m2::canonical_md_filename(&rel_path);
     let staged_canon = md_dir.join(format!("{}.mineru.md", safe_md_name.trim_end_matches(".md")));
     let staged_unified = md_dir.join(format!("{}.mineru.md", rel_path.replace(['/', '\\'], "__")));
-    let staged_legacy = root.join(".clearfolio_md").join(format!("{}.mineru.md", rel_path));
+    let staged_legacy = root.join(".clearfolio-md").join(format!("{}.mineru.md", rel_path));
     let staged_path = if staged_canon.exists() {
         staged_canon
     } else if staged_unified.exists() {

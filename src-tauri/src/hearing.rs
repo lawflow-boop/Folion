@@ -216,18 +216,202 @@ fn model_cannot_be_removed_during_transcription_tail() {
     assert!(model_lease(&dir, false).is_ok());
 }
 
+fn spec_min_bytes(size_mb: u64) -> u64 {
+    size_mb * 950_000
+}
+
+fn model_file_ready(path: &Path, size_mb: u64) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() >= spec_min_bytes(size_mb))
+}
+
 fn pick_active_model(models_dir: &Path) -> Option<(String, PathBuf)> {
     // Prefer large-v3-turbo > medium > small (skip speaker embedding .onnx model)
-    for (id, _, filename, _, _) in MODEL_SPECS.iter().rev() {
+    for (id, _, filename, size_mb, _) in MODEL_SPECS.iter().rev() {
         if *id == SPEAKER_MODEL_ID {
             continue;
         }
         let p = models_dir.join(filename);
-        if p.exists() && fs::metadata(&p).map(|m| m.len() > 10_000_000).unwrap_or(false) {
+        if model_file_ready(&p, *size_mb) {
             return Some((id.to_string(), p));
         }
     }
     None
+}
+
+/// Install a fully downloaded and checksum-verified weight file. The caller
+/// removes the temporary download on error so a busy model lease never leaves
+/// hundreds of megabytes behind.
+fn install_downloaded_model(
+    models_dir: &Path,
+    tmp_path: &Path,
+    final_path: &Path,
+    filename: &str,
+) -> Result<(), String> {
+    if fs::symlink_metadata(final_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("拒绝覆盖模型符号链接".into());
+    }
+    let _exclusive = model_lease(models_dir, true)?;
+    if filename == SPEAKER_MODEL_FILENAME {
+        *SPEAKER_WORKER.lock().map_err(|_| "声纹程序正在退出，请重试")? = None;
+    }
+    fs::rename(tmp_path, final_path).map_err(|e| format!("安装模型失败：{e}"))
+}
+
+#[test]
+fn pick_active_model_skips_truncated_partial_weights() {
+    let dir = app_support_dir().unwrap().join(format!("truncated-model-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let truncated = dir.join("ggml-large-v3-turbo-q5_0.bin");
+    let f = fs::File::create(&truncated).unwrap();
+    f.set_len(20_000_000).unwrap();
+    assert_eq!(pick_active_model(&dir), None);
+    let valid_small = dir.join("ggml-small-q5_1.bin");
+    fs::File::create(&valid_small).unwrap().set_len(190_000_000).unwrap();
+    assert_eq!(pick_active_model(&dir).map(|(id, _)| id), Some("small-q5_1".to_string()));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn downloaded_model_install_failure_leaves_temp_removable_and_busy_lease_safe() {
+    let dir = app_support_dir().unwrap().join(format!("dl-install-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let tmp = dir.join("ggml-small-q5_1.bin.1.downloading");
+    fs::write(&tmp, b"verified-weights").unwrap();
+    let target = dir.join("ggml-small-q5_1.bin");
+    let shared = model_lease(&dir, false).unwrap();
+    let err = install_downloaded_model(&dir, &tmp, &target, "ggml-small-q5_1.bin").unwrap_err();
+    assert!(err.contains("模型正在使用"), "busy lease should be reported: {err}");
+    assert!(tmp.exists() && !target.exists(), "failed install must not move or drop the temp file itself");
+    drop(shared);
+    install_downloaded_model(&dir, &tmp, &target, "ggml-small-q5_1.bin").unwrap();
+    assert!(!tmp.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"verified-weights");
+    // Replacing through a planted symlink is refused and leaves its target untouched.
+    let neighbor = dir.join("neighbor.txt");
+    fs::write(&neighbor, b"keep").unwrap();
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&neighbor, &target).unwrap();
+    assert!(install_downloaded_model(&dir, &tmp, &target, "ggml-small-q5_1.bin").is_err());
+    assert_eq!(fs::read(&neighbor).unwrap(), b"keep");
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Short microphone jobs are cancellable, but a session switch must only stop
+/// the level test / readback — never a voiceprint enrollment running in the
+/// same window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShortMicKind {
+    Test,
+    Voiceprint,
+}
+
+static SHORT_MIC_TASKS: Mutex<Vec<(String, ShortMicKind, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+pub(super) struct ShortMicCancel {
+    window_label: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl ShortMicCancel {
+    pub(super) fn register(window_label: &str, kind: ShortMicKind) -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        SHORT_MIC_TASKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((window_label.to_string(), kind, flag.clone()));
+        Self {
+            window_label: window_label.to_string(),
+            flag,
+        }
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn wait_ms(&self, total_ms: u64) -> bool {
+        let step_ms = 100u64;
+        let mut elapsed = 0u64;
+        while elapsed < total_ms {
+            if self.stopped() {
+                return false;
+            }
+            let chunk = (total_ms - elapsed).min(step_ms);
+            std::thread::sleep(std::time::Duration::from_millis(chunk));
+            elapsed += chunk;
+        }
+        !self.stopped()
+    }
+}
+
+impl Drop for ShortMicCancel {
+    fn drop(&mut self) {
+        let mut guard = SHORT_MIC_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(lbl, _, f)| !(lbl == &self.window_label && Arc::ptr_eq(f, &self.flag)));
+    }
+}
+
+/// Cancels short microphone jobs of one window. `only` narrows the cancel to a
+/// single job kind; `None` (window close / app shutdown) cancels every kind.
+fn cancel_short_mic_window(window_label: &str, only: Option<ShortMicKind>) {
+    let guard = SHORT_MIC_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (lbl, kind, flag) in guard.iter() {
+        if lbl == window_label && only.is_none_or(|wanted| wanted == *kind) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn cancel_all_short_mic() {
+    let guard = SHORT_MIC_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, _, flag) in guard.iter() {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+// Window and app shutdown touch both the short-task registry and the live capture slot.
+#[cfg(test)]
+static MIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn short_mic_cancel_stops_on_matching_window_or_shutdown_all() {
+    let _serial = MIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let main_task = ShortMicCancel::register("main", ShortMicKind::Test);
+    let other_task = ShortMicCancel::register("doc-popout", ShortMicKind::Test);
+    assert!(!main_task.stopped());
+    assert!(!other_task.stopped());
+    shutdown_window("main");
+    assert!(main_task.stopped());
+    assert!(!other_task.stopped());
+    assert!(!main_task.wait_ms(200));
+    shutdown_all();
+    assert!(other_task.stopped());
+}
+
+#[test]
+fn test_cancel_command_leaves_voiceprint_enrollment_running() {
+    let _serial = MIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let test_task = ShortMicCancel::register("main", ShortMicKind::Test);
+    let voiceprint = ShortMicCancel::register("main", ShortMicKind::Voiceprint);
+    // A session switch in the hearing cockpit must only stop the level test.
+    cancel_short_mic_window("main", Some(ShortMicKind::Test));
+    assert!(test_task.stopped());
+    assert!(!voiceprint.stopped(), "voiceprint enrollment must survive a session switch");
+    // Closing the window still cancels everything in it.
+    cancel_short_mic_window("main", None);
+    assert!(voiceprint.stopped());
+}
+
+pub(crate) fn shutdown_window(window_label: &str) {
+    cancel_short_mic_window(window_label, None);
+    live::shutdown_window(window_label);
+}
+
+pub(crate) fn shutdown_all() {
+    cancel_all_short_mic();
+    live::shutdown_all();
+    *SPEAKER_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 // ========== Real Neural Speaker Embedding Engine (sherpa-onnx + Alibaba DAMO 3D-Speaker CAM++) ==========
@@ -271,10 +455,13 @@ impl SpeakerWorker {
         let (pipe, child_pipe) = std::os::unix::net::UnixStream::pair()?;
         pipe.set_write_timeout(Some(Duration::from_secs(3)))?;
         pipe.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let child = Command::new(binary).arg(model)
+        let child = Command::new(binary)
+            .arg(model)
+            .env_remove("DYLD_LIBRARY_PATH")
             .stdin(Stdio::from(OwnedFd::from(child_pipe.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(child_pipe)))
-            .stderr(Stdio::null()).spawn()?;
+            .stderr(Stdio::null())
+            .spawn()?;
         Ok(Self { child, pipe, model: model.into(), binary: binary.into(), modified })
     }
 
@@ -862,8 +1049,12 @@ pub fn get_hearing_engine_status(app: AppHandle) -> Result<HearingEngineStatus, 
     let mut models = Vec::new();
     for (id, label, filename, size_mb, desc) in MODEL_SPECS {
         let p = models_dir.join(filename);
-        let bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        let downloaded = bytes > 10_000_000;
+        let downloaded = model_file_ready(&p, *size_mb);
+        let bytes = if downloaded {
+            fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
         models.push(AsrModelInfo {
             id: id.to_string(),
             label: label.to_string(),
@@ -929,6 +1120,9 @@ pub async fn download_asr_model(app: AppHandle, model_id: String) -> Result<Stri
         let est_total_bytes = spec.3 * 1024 * 1024;
         let models_dir = models_asr_dir()?;
         let final_path = models_dir.join(filename);
+        if fs::symlink_metadata(&final_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("拒绝覆盖模型符号链接".into());
+        }
         let tmp_path = models_dir.join(format!("{}.{}.downloading", filename, Local::now().timestamp_nanos_opt().unwrap_or_default()));
 
         let urls: Vec<String> = if model_id == SPEAKER_MODEL_ID {
@@ -950,7 +1144,7 @@ pub async fn download_asr_model(app: AppHandle, model_id: String) -> Result<Stri
         };
 
         let mut last_err = String::new();
-        for url in &urls {
+        'urls: for url in &urls {
             let _ = fs::remove_file(&tmp_path);
             let mut child = match Command::new("/usr/bin/curl")
                 .args(["-q", "-L", "--proto", "=https", "--connect-timeout", "15", "--max-time", "1800", "--fail", "--silent", "--show-error", "-o"])
@@ -975,12 +1169,29 @@ pub async fn download_asr_model(app: AppHandle, model_id: String) -> Result<Stri
                                 .map(|m| m.len() > 5_000_000)
                                 .unwrap_or(false)
                         {
-                            if crate::toolkit::sha256_file(&tmp_path)? != expected {
-                                last_err = "模型 SHA-256 校验失败".into();
-                                let _ = fs::remove_file(&tmp_path);
-                                break;
+                            match crate::toolkit::sha256_file(&tmp_path) {
+                                Ok(hash) if hash == expected => {}
+                                Ok(_) => {
+                                    last_err = "模型 SHA-256 校验失败".into();
+                                    let _ = fs::remove_file(&tmp_path);
+                                    break;
+                                }
+                                Err(e) => {
+                                    last_err = format!("模型 SHA-256 校验失败：{e}");
+                                    let _ = fs::remove_file(&tmp_path);
+                                    break;
+                                }
                             }
-                            fs::rename(&tmp_path, &final_path).map_err(|e| format!("安装模型失败：{e}"))?;
+                            if let Err(e) = install_downloaded_model(
+                                &models_dir,
+                                &tmp_path,
+                                &final_path,
+                                filename,
+                            ) {
+                                let _ = fs::remove_file(&tmp_path);
+                                last_err = e;
+                                break 'urls;
+                            }
                             let _ = app.emit(
                                 "clearfolio://asr-download-progress",
                                 AsrDownloadProgress {
@@ -1045,29 +1256,40 @@ pub async fn download_asr_model(app: AppHandle, model_id: String) -> Result<Stri
 }
 
 #[tauri::command]
-pub fn delete_asr_model(model_id: String) -> Result<(), String> {
-    if live::in_use() { return Err("正在使用麦克风，请在本场结束后移除模型".into()); }
-    if model_id == pack::ID || model_id == pack::CHECK_ID || model_id == pack::SPLIT_ID {
-        let dir = models_asr_dir()?;
-        let _exclusive = model_lease(&dir, true)?;
-        let pack_dir = dir.join(&model_id);
-        if pack_dir.is_symlink() { return Err("拒绝移除链接目录".into()); }
-        return crate::move_to_user_trash_or_remove(&pack_dir).map(|_| ());
-    }
-    let spec = MODEL_SPECS
-        .iter()
-        .find(|(id, _, _, _, _)| *id == model_id)
-        .ok_or_else(|| "未知模型".to_string())?;
-    let models_dir = models_asr_dir()?;
-    let _exclusive = model_lease(&models_dir, true)?;
-    let p = models_dir.join(spec.2);
-    if spec.2 == SPEAKER_MODEL_FILENAME {
-        *SPEAKER_WORKER.lock().map_err(|_| "声纹程序正在退出，请重试")? = None;
-    }
-    if p.exists() {
-        fs::remove_file(p).map_err(|e| format!("删除模型失败: {e}"))?;
-    }
-    Ok(())
+pub async fn delete_asr_model(model_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if live::in_use() { return Err("正在使用麦克风，请在本场结束后移除模型".into()); }
+        if model_id == pack::ID || model_id == pack::CHECK_ID || model_id == pack::SPLIT_ID {
+            let dir = models_asr_dir()?;
+            let _exclusive = model_lease(&dir, true)?;
+            let pack_dir = dir.join(&model_id);
+            return match fs::symlink_metadata(&pack_dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(m) if m.file_type().is_symlink() => Err("拒绝移除链接目录".into()),
+                Ok(_) => crate::move_to_user_trash_or_remove(&pack_dir).map(|_| ()),
+                Err(e) => Err(format!("读取模型目录状态失败: {e}")),
+            };
+        }
+        let spec = MODEL_SPECS
+            .iter()
+            .find(|(id, _, _, _, _)| *id == model_id)
+            .ok_or_else(|| "未知模型".to_string())?;
+        let models_dir = models_asr_dir()?;
+        let _exclusive = model_lease(&models_dir, true)?;
+        let p = models_dir.join(spec.2);
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("拒绝移除链接文件".into());
+        }
+        if spec.2 == SPEAKER_MODEL_FILENAME {
+            *SPEAKER_WORKER.lock().map_err(|_| "声纹程序正在退出，请重试")? = None;
+        }
+        if p.exists() {
+            fs::remove_file(p).map_err(|e| format!("删除模型失败: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("移除模型任务中断: {e}"))?
 }
 
 #[tauri::command]
@@ -1768,19 +1990,50 @@ mod turns;
 mod voiceprint;
 
 #[tauri::command]
-pub async fn test_hearing_mic(input_device: Option<String>) -> Result<String, String> {
+pub async fn test_hearing_mic(
+    window: tauri::Window,
+    input_device: Option<String>,
+) -> Result<String, String> {
+    let win_label = window.label().to_string();
+    let cancel = ShortMicCancel::register(&win_label, ShortMicKind::Test);
     authorize_microphone().await?;
     tauri::async_runtime::spawn_blocking(move || {
-        mic_check::run(input_device.as_deref().filter(|s| !s.trim().is_empty()))
-    }).await.map_err(|_| "试音任务中断，请重新试音".to_string())?
+        mic_check::run(
+            input_device.as_deref().filter(|s| !s.trim().is_empty()),
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|_| "试音任务中断，请重新试音".to_string())?
 }
 
 #[tauri::command]
-pub async fn test_hearing_readback(app:AppHandle, input_device:Option<String>, far_field:bool)->Result<String,String> {
+pub async fn test_hearing_readback(
+    window: tauri::Window,
+    app: AppHandle,
+    input_device: Option<String>,
+    far_field: bool,
+) -> Result<String, String> {
+    let win_label = window.label().to_string();
+    let cancel = ShortMicCancel::register(&win_label, ShortMicKind::Test);
     authorize_microphone().await?;
     tauri::async_runtime::spawn_blocking(move || {
-        mic_check::readback(&app,input_device.as_deref().filter(|s|!s.trim().is_empty()),far_field)
-    }).await.map_err(|_| "试读中断，请重试".to_string())?
+        mic_check::readback(
+            &app,
+            input_device.as_deref().filter(|s| !s.trim().is_empty()),
+            far_field,
+            &cancel,
+        )
+    })
+    .await
+    .map_err(|_| "试读中断，请重试".to_string())?
+}
+
+#[tauri::command]
+pub fn cancel_hearing_mic_test(window: tauri::Window) {
+    // Only the level test / readback of this window; a voiceprint enrollment
+    // running in the same window must not be interrupted by a session switch.
+    cancel_short_mic_window(window.label(), Some(ShortMicKind::Test));
 }
 
 #[tauri::command]
@@ -2032,10 +2285,13 @@ fn build_cpal_mono_stream_with_watchdog(
 
 #[tauri::command]
 pub async fn record_my_voiceprint_native(
+    window: tauri::Window,
     app: AppHandle,
     speaker_label: String,
     duration_secs: u64,
 ) -> Result<String, String> {
+    let win_label = window.label().to_string();
+    let cancel = ShortMicCancel::register(&win_label, ShortMicKind::Voiceprint);
     authorize_microphone().await?;
     let secs = duration_secs.clamp(3, 12);
     tauri::async_runtime::spawn_blocking(move || {
@@ -2043,12 +2299,19 @@ pub async fn record_my_voiceprint_native(
         let peak = Arc::new(Mutex::new(0.0f32));
         let _lease = model_lease(&models_asr_dir()?, false)?;
         let _mic = MIC_DEVICE.try_lock().map_err(|_| "麦克风正在使用中，请先停止采音")?;
+        if cancel.stopped() {
+            return Err("窗口已关闭，已停止声纹采音".into());
+        }
         let (stream, sr) = build_cpal_mono_stream(buf.clone(), peak.clone())?;
 
         let total_ms = secs * 1000;
         let step_ms = 120u64;
         let mut elapsed = 0u64;
         while elapsed < total_ms {
+            if cancel.stopped() {
+                drop(stream);
+                return Err("窗口已关闭，已停止声纹采音".into());
+            }
             std::thread::sleep(std::time::Duration::from_millis(step_ms));
             elapsed += step_ms;
             let lv = peak.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or(0.0);
@@ -2062,6 +2325,9 @@ pub async fn record_my_voiceprint_native(
             );
         }
         drop(stream);
+        if cancel.stopped() {
+            return Err("窗口已关闭，已停止声纹采音".into());
+        }
 
         let raw = buf.lock().map(|v| v.clone()).unwrap_or_default();
         if raw.len() < (sr as usize) {
@@ -2303,9 +2569,17 @@ pub async fn start_hearing_mic_native(
         );
     }
 
-    let lease = live::Control::claim(bound_task_id.clone(), cloud_provider.is_none(), local_model_opt.is_some())?;
+    let lease = live::Control::claim(
+        window.label().to_owned(),
+        bound_task_id.clone(),
+        cloud_provider.is_none(),
+        local_model_opt.is_some(),
+    )?;
     let task = lease.0.clone();
     authorize_microphone().await?;
+    if task.stop.load(Ordering::SeqCst) {
+        return Err("录音窗口已关闭，已取消启动采音".into());
+    }
 
     let stop_flag = task.stop.clone();
     let mut capture = capture::Capture::new(capture::Owner {

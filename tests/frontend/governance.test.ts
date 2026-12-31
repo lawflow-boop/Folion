@@ -139,3 +139,28 @@ it('S01 retains the source coordinates and signed integer cents', async()=>{
   expect(inspectAmount('被告毛利负120元','claim').status).toBe('review');
   expect(inspectAmount('霁蓝负120元','claim',['霁蓝']).yuan).toBe(120);
 });
+
+it('repairs missing and duplicate hearing row keys without overwriting the original on load', async()=>{
+  const {loadCaseSessions,editSessionView,writeSessionView}=await import('../../src/lib/hearingSessions');
+  const lines=['same','same',undefined,'recovered-line-1'].map((id,i)=>({
+    id,text:String(i),speaker:'甲',role:'ours',time:'1',
+  }));
+  const raw=JSON.stringify([{id:'s',title:'场',createdAt:'1',lines}]);
+  const key='clearfolio_hearing_sessions_legacy-keys_proc-1';
+  const store=new Map([[key,raw]]);
+  vi.stubGlobal('localStorage',{getItem:(k:string)=>store.get(k)??null,setItem:(k:string,v:string)=>store.set(k,v)});
+  try {
+    const view=loadCaseSessions('legacy-keys');
+    const ids=view[0].lines.map(l=>l.id);
+    expect(new Set(ids).size).toBe(4);
+    expect(ids[0]).toBe('same');
+    expect(ids[3]).toBe('recovered-line-1');
+    expect(loadCaseSessions('legacy-keys')).toEqual(view);
+    expect(writeSessionView('legacy-keys',view)).toBeNull();
+    expect(store.get(key)).toBe(raw);
+    const next=editSessionView(view,[{...view[0],lines:view[0].lines.slice(1)}]);
+    expect(writeSessionView('legacy-keys',next)).toEqual(next);
+    expect([...store.entries()].some(([k,v])=>k.startsWith('clearfolio_recovery_')&&v===raw)).toBe(true);
+    expect(loadCaseSessions('legacy-keys')).toEqual(next);
+  } finally { vi.unstubAllGlobals(); }
+});

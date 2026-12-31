@@ -1219,7 +1219,17 @@ export const DocumentPane: React.FC<DocumentPaneProps> = ({
                     dataUrl={rightBinaryData.dataUrl}
                     annotations={annotations.filter((a) => !a.linkPending && a.filePath === activeRightTab.path)}
                     locatedToken={locateRight ? locatedPara?.token : undefined}
-                    locatedPage={locateRight ? targetPage : null}
+                    locatedPage={locateRight && locatedPara?.path === activeRightTab.path ? targetPage : null}
+                    onExportAnnotatedPdf={
+                      onExportAnnotatedPdf
+                        ? () =>
+                            onExportAnnotatedPdf(
+                              activeRightTab.path,
+                              annotations.filter((a) => !a.linkPending && a.filePath === activeRightTab.path),
+                              rightBinaryData.previewDigest
+                            )
+                        : undefined
+                    }
                     onAddAnnotation={onAddAnnotation}
                     onAskPiWithQuote={onAskPiWithQuote}
                     onCopyWithCitation={onCopyWithCitation}

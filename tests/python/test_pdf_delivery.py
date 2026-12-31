@@ -58,6 +58,121 @@ class PdfDelivery(unittest.TestCase):
 
     def test_page_range_cannot_overflow_desktop_counter(self):
         self.assertFalse(self.merge(startNumber=4294967295, stampEnabled=False)['ok'])
+
+    def test_zero_page_source_never_mints_an_inverted_range(self):
+        empty = self.src.with_name('empty.pdf')
+        empty.write_bytes(
+            b'%PDF-1.4\n'
+            b'1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n'
+            b'2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n'
+            b'trailer<</Root 1 0 R>>\n%%EOF\n'
+        )
+        with fitz.open(empty) as doc:
+            self.assertEqual(len(doc), 0)
+        result = pdf.cmd_merge_bates(dict(
+            self.payload,
+            files=[dict(path=str(self.src)), dict(path=str(empty), fileName='empty.pdf')],
+        ))
+        self.assertFalse(result['ok'])
+        self.assertFalse(self.out.exists())
+
+    def redact_lines(self, lines, font=None, **options):
+        src = self.src.with_name('numbers.pdf')
+        with fitz.open() as doc:
+            page = doc.new_page()
+            for i, text in enumerate(lines):
+                page.insert_text((40, 80 + i * 40), text, fontname='sample' if font else 'helv',
+                                 fontfile=font)
+            doc.save(src)
+        before = src.read_bytes()
+        result = pdf.cmd_redact(dict(self.payload, sourcePath=str(src), **options))
+        self.assertEqual(src.read_bytes(), before)
+        return result
+
+    def test_embedded_arial_number_groups(self):
+        font = '/System/Library/Fonts/Supplemental/Arial.ttf'
+        if not Path(font).exists():
+            self.skipTest('Requires macOS Arial')
+        result = self.redact_lines(['Mobile: 138 0000 0000', 'ID: 110101 19900101 123X',
+                                    'Card: 6222 0000 0000 0000', 'Mobile: 13900000000',
+                                    'Mobile: 137-0000-0000', 'Control: 42'], font)
+        self.assertFalse(result['blocked'])
+        self.assertEqual(result['redactedCount'], 5)
+        with fitz.open(self.out) as doc:
+            text = doc[0].get_text()
+            self.assertEqual(''.join(c for c in text if c.isdigit()), '42')
+            self.assertNotIn('X', text)
+
+    def test_number_separators_preserve_offsets_and_column_barriers(self):
+        for sep in '\xa0\u2009\u202f\u2007\u2010\u2011\xad\u200b':
+            for groups in [('138', '0000', '0000'), ('110101', '19900101', '123X'),
+                           ('6222', '0000', '0000', '0000')]:
+                number = sep.join(groups)
+                self.assertEqual(pdf._find_sensitive_spans_in_string(
+                    '字段：' + number, True, True, True, []), [(3, 3 + len(number))])
+        self.assertEqual(pdf._normalize_digits('138\x1f00000000'), '138\x1f00000000')
+
+    def test_overlapping_number_rules_count_each_occurrence_once(self):
+        result = self.redact_lines(['ID: 11010119900101123X', 'ID: 110101199001011230'])
+        self.assertEqual(result['redactedCount'], 2)
+        with fitz.open(self.out) as doc:
+            self.assertNotRegex(doc[0].get_text(), r'[\dX]')
+
+    def test_duplicate_custom_and_auto_hits_count_once(self):
+        result = self.redact_lines(['Mobile: 13800000000', 'Mobile: 13800000000'],
+                                   customTerms=['13800000000'])
+        self.assertEqual(result['redactedCount'], 2)
+
+    def test_long_reference_and_two_distinct_phones(self):
+        result = self.redact_lines(['Ref: 123456789012345678901234',
+                                    'Mobile: 13800000000 13900000000'])
+        self.assertEqual(result['redactedCount'], 2)
+        with fitz.open(self.out) as doc:
+            text = doc[0].get_text()
+            self.assertIn('123456789012345678901234', text)
+            self.assertNotIn('13800000000', text)
+            self.assertNotIn('13900000000', text)
+
+    def test_adjacent_numbers_never_leave_a_card_suffix(self):
+        result = self.redact_lines(['Contact: 13800000000 6222 0000 0000 1234',
+                                    'Cards: 6222 0000 0000 2345 6222 0000 0000 3456',
+                                    'Contact: 6222 0000 0000 4567 13900000000'])
+        self.assertEqual(result['redactedCount'], 6)
+        self.assertFalse(result['blocked'])
+        with fitz.open(self.out) as doc:
+            self.assertNotRegex(doc[0].get_text(), r'\d')
+
+    def test_grouped_mobiles_are_not_partial_cards(self):
+        for text in ['13800000000 139 0000 0000', '138 0000 0000 139 0000 0000',
+                     '138 0000 0000 13900000000', '138-0000-0000\xa013900000000']:
+            self.assertEqual(pdf._redact_plain_string(text, False, True, False, []), (text, 0))
+            self.assertEqual(pdf._redact_plain_string(text, False, True, True, [])[1], 2)
+        result = self.redact_lines(['Mobile: 13800000000 139 0000 0000'], redactPhone=False)
+        self.assertEqual(result['redactedCount'], 0)
+        with fitz.open(self.out) as doc:
+            self.assertIn('13800000000 139 0000 0000', doc[0].get_text())
+
+    def test_unknown_glyph_inside_possible_number_blocks_publication(self):
+        extract = pdf._extract_page_char_map
+        def missing_glyph(page):
+            text, rects, ctx = extract(page)
+            return text.replace('?', '\x00'), rects, ctx
+        with patch.object(pdf, '_extract_page_char_map', missing_glyph):
+            result = self.redact_lines(['Mobile: 138?0000?0000'])
+        self.assertTrue(result['blocked'])
+        self.assertFalse(self.out.exists())
+        self.assertIn('第 1 页', result['warning'])
+
+    def test_body_and_attachment_failures_are_both_reported(self):
+        src = self.src.with_name('mixed.pdf')
+        with fitz.open(self.src) as doc:
+            doc.embfile_add('sample.txt', '138\u202f0000\u202f0000'.encode())
+            doc.save(src)
+        with patch.object(fitz.Page, 'apply_redactions', return_value=False):
+            result = pdf.cmd_redact(dict(self.payload, sourcePath=str(src), customTerms=['模拟蓝枫']))
+        self.assertTrue(result['blocked'])
+        self.assertIn('第 1 页正文', result['warning'])
+        self.assertIn('sample.txt', result['warning'])
         self.assertFalse(self.out.exists())
 
     def test_custom_redaction_covers_wrapped_text(self):

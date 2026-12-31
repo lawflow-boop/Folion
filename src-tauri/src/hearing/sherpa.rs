@@ -43,6 +43,7 @@ impl Worker {
             cmd.arg(pack.join("seg.onnx")).arg(model);
         }
         let child = cmd
+            .env_remove("DYLD_LIBRARY_PATH")
             .stdin(Stdio::from(OwnedFd::from(remote.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(remote)))
             .stderr(Stdio::null())

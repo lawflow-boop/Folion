@@ -1793,14 +1793,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {agentCaps && agentCaps.skills.length > 0 && (
                     <div className="flex items-center justify-between border-t border-[var(--hairline)] pt-3 text-[11.5px] text-[var(--text-tertiary)]">
                       <span>
-                        本机系统技能库（~/.agents/skills）已自动同步加载 {agentCaps.skills.length} 项技能
+                        检测到本机系统技能库（~/.agents/skills）共 {agentCaps.skills.length} 项技能，可在上方按需一键移植
                       </span>
                       {isTauri() && (
                         <button
                           type="button"
                           onClick={() =>
                             backend
-                              .openWithSystemApp(agentCaps.skillsDir)
+                              .revealInFinder(agentCaps.skillsDir)
                               .catch((e) => onNotify(String(e)))
                           }
                           className="font-medium text-[var(--accent)] hover:underline"

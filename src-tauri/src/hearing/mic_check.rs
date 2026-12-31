@@ -2,36 +2,57 @@
 //! external service, voiceprint enrollment or case transcription events.
 use super::*;
 
-fn sample(selected:Option<&str>, seconds:u64) -> Result<(String,Vec<f32>),String> {
+fn sample(
+    selected: Option<&str>,
+    seconds: u64,
+    cancel: &ShortMicCancel,
+) -> Result<(String, Vec<f32>), String> {
+    if cancel.stopped() {
+        return Err("已停止麦克风试音".into());
+    }
     let _guard = MIC_DEVICE.try_lock().map_err(|_| "麦克风正在使用中，请稍后试音")?;
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let failed = Arc::new(AtomicBool::new(false));
     let (stream, rate, device) = build_cpal_mono_stream_with_watchdog(
-        buffer.clone(), Arc::default(), failed.clone(), Arc::default(), selected,
+        buffer.clone(),
+        Arc::default(),
+        failed.clone(),
+        Arc::default(),
+        selected,
     )?;
-    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    let completed = cancel.wait_ms(seconds * 1000);
     drop(stream);
+    if !completed {
+        return Err("已停止麦克风试音".into());
+    }
     let samples = buffer.lock().map_err(|_| "试音数据读取失败")?;
-    if failed.load(Ordering::SeqCst) || samples.len() < (seconds as usize-1)*rate as usize {
+    if failed.load(Ordering::SeqCst) || samples.len() < (seconds as usize - 1) * rate as usize {
         return Err(format!("{device} 采音中断，请检查设备连接并重试。"));
     }
-    Ok((device,resample_to_16k(&samples,rate)))
+    Ok((device, resample_to_16k(&samples, rate)))
 }
 
-pub(super) fn run(selected: Option<&str>) -> Result<String, String> {
-    let (device,pcm)=sample(selected,5)?;
-    Ok(format!("{device} · {}",diagnose(&pcm)))
+pub(super) fn run(selected: Option<&str>, cancel: &ShortMicCancel) -> Result<String, String> {
+    let (device, pcm) = sample(selected, 5, cancel)?;
+    Ok(format!("{device} · {}", diagnose(&pcm)))
 }
 
-pub(super) fn readback(app:&AppHandle, selected:Option<&str>, far:bool) -> Result<String,String> {
+pub(super) fn readback(
+    app: &AppHandle,
+    selected: Option<&str>,
+    far: bool,
+    cancel: &ShortMicCancel,
+) -> Result<String, String> {
     let models = models_asr_dir()?;
-    let _lease = model_lease(&models,false)?;
-    let model = pick_active_model(&models).ok_or("请先在庭审与语音设置中安装 Whisper")?.1;
-    let (bin,_) = find_asr_binary(app).ok_or("找不到内置本机转写程序")?;
-    let runtime=bin.parent().ok_or("本机转写目录不可用")?;
-    let (device,pcm)=sample(selected,8)?;
-    let summary=diagnose(&pcm);
-    let result=transcribe(runtime,&models,&model,pcm,far)?;
+    let _lease = model_lease(&models, false)?;
+    let model = pick_active_model(&models)
+        .ok_or("请先在庭审与语音设置中安装 Whisper")?
+        .1;
+    let (bin, _) = find_asr_binary(app).ok_or("找不到内置本机转写程序")?;
+    let runtime = bin.parent().ok_or("本机转写目录不可用")?;
+    let (device, pcm) = sample(selected, 8, cancel)?;
+    let summary = diagnose(&pcm);
+    let result = transcribe(runtime, &models, &model, pcm, far)?;
     Ok(format!("{device} · {summary}\n{result}"))
 }
 

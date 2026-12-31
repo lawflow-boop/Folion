@@ -65,6 +65,10 @@ def cmd_merge_bates(payload):
             out_doc.close()
             return {"ok": False, "error": f"PDF 受密码保护：{file_name}"}
         count = len(src)
+        if count == 0:
+            src.close()
+            out_doc.close()
+            return {"ok": False, "error": f"PDF 不含任何页面，无法汇编：{file_name}"}
         if cursor + count - 1 > 0xFFFFFFFF:
             src.close()
             out_doc.close()
@@ -138,10 +142,18 @@ def cmd_merge_bates(payload):
     }
 
 
+# Keep one character per glyph so offsets still map to the original boxes.
+# Do not use \s: it also matches our hard table boundary (\x1f).
+_NUMBER_SPACES = " \t\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u200b\u202f\u205f\u3000\ufeff"
+_NUMBER_TRANSLATION = str.maketrans({
+    **dict(zip("０１２３４５６７８９Ｘｘ．", "0123456789Xx.")),
+    **dict.fromkeys(_NUMBER_SPACES, " "),
+    **dict.fromkeys("－—–‐‑‒−\xad", "-"),
+})
+
+
 def _normalize_digits(s: str) -> str:
-    """Convert fullwidth digits/hyphens/spaces/dots to ASCII for reliable detection while keeping 1:1 char length."""
-    trans = str.maketrans("０１２３４５６７８９－—–　Ｘｘ．", "0123456789--- Xx.")
-    return s.translate(trans)
+    return s.translate(_NUMBER_TRANSLATION)
 
 
 def _is_currency_context(text: str, start: int, end: int) -> bool:
@@ -359,7 +371,7 @@ def _extract_page_char_map(page):
         consec_spaces = 0
 
         for c, r, span_size in info["raw_chars"]:
-            if c in (" ", "\t", "\u3000"):
+            if c in _NUMBER_SPACES:
                 consec_spaces += 1
                 # In explicit phone fields allow wide grouping spaces (e.g., "138     0000     0000");
                 # outside phone fields, >=4 spaces indicate separate table columns!
@@ -497,12 +509,56 @@ ID_CARD_PAT = re.compile(
         + [r"\d"] * 3 + [r"[\dXx]"]
     ) + r"(?![\dA-Za-z])"
 )
-BANK_CARD_PAT = re.compile(rf"(?<!\d)\d(?:{_SEP}\d){{15,}}(?!\d)")
+BANK_CARD_PAT = re.compile(rf"(?<!\d)\d(?:{_SEP}\d){{15,18}}(?!\d)")
+_NEXT_NUMBER_GROUP = re.compile(rf"{_SEP}\d")
 PHONE_PAT = re.compile(
     r"(?:(?<!\d)(?:\+|00)?86[ \t\-\r\n]{0,4}|(?<!\d))("
     r"1(?:[ \t\-\.\r\n]{0,6}[3-9])(?:[ \t\-\.\r\n]{0,6}\d){9}"
     r")(?!\d|\.\d)"
 )
+
+
+_STANDALONE_MOBILE = re.compile(r"1[3-9]\d{9}(?!\d)")
+
+
+def _bank_card_matches(text):
+    """Check overlapping starts too: a preceding year or phone may otherwise
+    consume the first groups of a card and leave its last digits visible.
+    Prefer disjoint hits when two complete numbers are side by side.
+    """
+    # A card candidate may start *inside* the first grouped mobile.
+    # Separate adjacent phones before searching, not just at match.start().
+    # Keep offsets unchanged and never cross a table boundary.
+    previous = None
+    masked = None
+    for phone in PHONE_PAT.finditer(text):
+        if previous and re.fullmatch(_SEP, text[previous.end():phone.start()]):
+            if masked is None:
+                masked = list(text)
+            masked[previous.start():phone.end()] = ["\x1f"] * (phone.end() - previous.start())
+        previous = phone
+    if masked is not None:
+        text = "".join(masked)
+    pos = 0
+    while (match := BANK_CARD_PAT.search(text, pos)) is not None:
+        # Keep a separate 11-digit mobile out of a neighboring card.
+        mobile = _STANDALONE_MOBILE.match(text, match.start())
+        if mobile:
+            group = _NEXT_NUMBER_GROUP.match(text, mobile.end())
+            if group and BANK_CARD_PAT.match(text, group.end() - 1):
+                pos = group.end() - 1
+                continue
+        yield match
+        pos = match.end()
+        following = _NEXT_NUMBER_GROUP.match(text, pos)
+        if not following:
+            continue
+        next_start = following.end() - 1
+        if BANK_CARD_PAT.match(text, next_start) or _STANDALONE_MOBILE.match(text, next_start):
+            continue
+        # The next group cannot start a complete card. Retry from the
+        # next group inside this hit, keeping the same original offsets.
+        pos = match.start() + 1
 
 
 def _find_phone_matches(page_text: str, norm_text: str, char_ctx):
@@ -566,7 +622,7 @@ def _find_sensitive_spans_in_string(
             spans.append((m.start(), m.end()))
 
     if redact_bank_card:
-        for m in BANK_CARD_PAT.finditer(norm):
+        for m in _bank_card_matches(norm):
             digits_only = re.sub(r"\D", "", norm[m.start() : m.end()])
             if 16 <= len(digits_only) and not _is_currency_context(raw_text, m.start(), m.end()):
                 spans.append((m.start(), m.end()))
@@ -590,6 +646,10 @@ def _find_sensitive_spans_in_string(
         for m in re.finditer(re.escape(term), raw_text, flags=re.IGNORECASE):
             spans.append((m.start(), m.end()))
 
+    return _merge_spans(spans)
+
+
+def _merge_spans(spans):
     if not spans:
         return []
     spans.sort()
@@ -801,21 +861,35 @@ def cmd_redact(payload):
         needs_apply = False
 
         # 1. Exact coordinate-level redaction for structured sensitive numbers
-        def redact_span(s_idx: int, e_idx: int):
+        marked_boxes = set()
+
+        def redact_boxes(boxes):
+            # search_for and the character map can return the same location.
             nonlocal page_hits, needs_apply
-            boxes = _merge_line_rects(char_rects[s_idx:e_idx])
+            added = False
             for box in boxes:
+                key = tuple(box)
+                if key in marked_boxes:
+                    continue
                 page.add_redact_annot(box, fill=(0, 0, 0))
-            if boxes:
+                marked_boxes.add(key)
+                added = True
+            if added:
                 page_hits += 1
                 needs_apply = True
 
+        def redact_span(s_idx: int, e_idx: int):
+            redact_boxes(_merge_line_rects(char_rects[s_idx:e_idx]))
+
+        # A single ID can also match the card rule, including just its
+        # numeric prefix when the final character is X.
+        number_spans = []
         if redact_id_card:
             for m in ID_CARD_PAT.finditer(norm_text):
-                redact_span(m.start(), m.end())
+                number_spans.append(m.span())
 
         if redact_bank_card:
-            for m in BANK_CARD_PAT.finditer(norm_text):
+            for m in _bank_card_matches(norm_text):
                 digits_only = re.sub(r"\D", "", norm_text[m.start() : m.end()])
                 if 16 <= len(digits_only):
                     _, in_amount_ctx = _span_ctx(char_ctx, m.start(), m.end())
@@ -823,23 +897,23 @@ def cmd_redact(payload):
                         if (p_idx + 1) not in conflict_pages:
                             conflict_pages.append(p_idx + 1)
                     else:
-                        redact_span(m.start(), m.end())
+                        number_spans.append(m.span())
 
         if redact_phone:
             phone_hits, phone_conflicts = _find_phone_matches(page_text, norm_text, char_ctx)
             for s_idx, e_idx in phone_conflicts:
                 if (p_idx + 1) not in conflict_pages:
                     conflict_pages.append(p_idx + 1)
-            for s_idx, e_idx in phone_hits:
-                redact_span(s_idx, e_idx)
+            number_spans.extend(phone_hits)
+
+        for start, end in _merge_spans(number_spans):
+            redact_span(start, end)
 
         # 2. Explicit user-specified custom terms
         for term in custom_terms:
             for r in page.search_for(term):
-                page.add_redact_annot(r, fill=(0, 0, 0))
+                redact_boxes([r])
                 unmatched.discard(term)
-                page_hits += 1
-                needs_apply = True
             for start, end in _wrapped_spans(page_text, term):
                 redact_span(start, end)
                 unmatched.discard(term)
@@ -1186,10 +1260,18 @@ def cmd_redact(payload):
                 # A pending mark can resemble a table rule and split the
                 # extracted text. Inspect its annotation type independently.
                 body_residual = any(a.type[0] == fitz.PDF_ANNOT_REDACT for a in page.annots() or [])
+                # Missing glyphs are ambiguous. Do not guess their content or
+                # silently approve a number split by a broken font mapping.
+                if "\x00" in post_norm or "\ufffd" in post_norm:
+                    probe = post_norm.replace("\x00", " ").replace("\ufffd", " ")
+                    if any(probe[a:b] != post_norm[a:b] for a, b in
+                           _find_sensitive_spans_in_string(probe, redact_id_card,
+                                                           redact_bank_card, redact_phone, [])):
+                        page_residual_carriers.append("疑似号码中有无法识别的字符")
                 if redact_id_card and ID_CARD_PAT.search(post_norm):
                     body_residual = True
                 if redact_bank_card:
-                    for m in BANK_CARD_PAT.finditer(post_norm):
+                    for m in _bank_card_matches(post_norm):
                         digits_only = re.sub(r"\D", "", post_norm[m.start() : m.end()])
                         if 16 <= len(digits_only):
                             _, in_amt = _span_ctx(post_ctx, m.start(), m.end())
@@ -1346,12 +1428,10 @@ def cmd_redact(payload):
         warnings.append(f"有 {len(unmatched)} 个自定义关键词未在正文中匹配，请核对原件和脱敏副本。")
     if flatten:
         warnings.append("复杂表单已转为静态页面，请复核显示内容。")
-    if blocked and not attachment_residuals:
-        warnings.append(f"复核仍有残留，已拦截输出（{'、'.join(residual_details)}）。")
-    if attachment_residuals:
-        warnings.append(
-            f"已拦截输出，未生成脱敏成品：检测到含疑似敏感信息或无法可靠核查的内嵌附件（{'、'.join(attachment_residuals)}）。系统未修改原件及附件，也未覆盖任何既有文件，请先人工处理内嵌附件后再重新脱敏。"
-        )
+    if blocked:
+        warnings.append(f"复核未通过，已拦截输出（{'、'.join(residual_details)}）。")
+        if attachment_residuals:
+            warnings.append("请人工核查内嵌附件后再重新脱敏。")
     if unverified_pages:
         warnings.append(
             f"第 {', '.join(str(p) for p in unverified_pages)} 页为扫描页或含图片，自动文本脱敏无法检测图片像素内的敏感信息，请逐页人工核验后方可对外发送。"

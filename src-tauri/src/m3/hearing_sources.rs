@@ -244,6 +244,16 @@ fn date_value(text: &str, cap: &regex::Captures<'_>) -> Option<chrono::NaiveDate
     chrono::NaiveDate::from_ymd_opt(year as i32, number(&cap[3], false)?, number(&cap[5], false)?)
 }
 
+pub(super) fn rmb_spans(text: &str) -> Vec<(std::ops::Range<usize>, i64)> {
+    MONEY.find_iter(text).filter_map(|m| rmb(text, m).map(|v| (m.range(), v))).collect()
+}
+
+pub(super) fn date_spans(text: &str) -> Vec<(std::ops::Range<usize>, chrono::NaiveDate)> {
+    DATE.captures_iter(text)
+        .filter_map(|cap| Some((cap.get(0)?.range(), date_value(text, &cap)?)))
+        .collect()
+}
+
 const TOPICS: &[&[&str]] = &[
     &["货款", "货物价款"], &["支付", "付款", "汇款", "转账", "打款", "汇入"],
     &["收款", "收到", "收讫", "到账", "入账"], &["借款", "借条", "借贷"],

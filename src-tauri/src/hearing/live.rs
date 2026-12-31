@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 static LIVE: Mutex<Option<Arc<Control>>> = Mutex::new(None);
 
 pub(super) struct Control {
+    pub window: String,
     pub id: String,
     pub capture: OnceLock<Arc<capture::Capture>>,
     pub stop: Arc<AtomicBool>,
@@ -17,18 +18,18 @@ pub(super) struct Control {
 }
 
 impl Control {
-    fn new(id: String, local: bool, has_local: bool) -> Self {
+    fn new(window: String, id: String, local: bool, has_local: bool) -> Self {
         Self {
-            id, capture: OnceLock::new(), stop: Arc::new(AtomicBool::new(false)),
+            window, id, capture: OnceLock::new(), stop: Arc::new(AtomicBool::new(false)),
             offline: AtomicBool::new(local), switched: AtomicBool::new(local),
             released: AtomicBool::new(false), has_local,
         }
     }
 
-    pub fn claim(id: String, local: bool, has_local: bool) -> Result<Lease, String> {
+    pub fn claim(window: String, id: String, local: bool, has_local: bool) -> Result<Lease, String> {
         let mut slot = LIVE.lock().map_err(|_| "无法核实麦克风状态")?;
         if slot.is_some() { return Err("已有录音任务正在启动或采音，请先停止".into()); }
-        let task = Arc::new(Self::new(id, local, has_local));
+        let task = Arc::new(Self::new(window, id, local, has_local));
         *slot = Some(task.clone());
         Ok(Lease(task))
     }
@@ -95,6 +96,29 @@ pub(super) fn in_use() -> bool {
     LIVE.lock().map(|slot| slot.is_some()).unwrap_or(true)
 }
 
+pub(super) fn shutdown_window(window_label: &str) {
+    let task = LIVE.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|t| t.window == window_label)
+        .cloned();
+    if let Some(task) = task {
+        task.stop.store(true, Ordering::SeqCst);
+        if let Some(capture) = task.capture.get() {
+            capture.close();
+        }
+    }
+}
+
+pub(super) fn shutdown_all() {
+    let task = LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(task) = task {
+        task.stop.store(true, Ordering::SeqCst);
+        if let Some(capture) = task.capture.get() {
+            capture.close();
+        }
+    }
+}
+
 pub(super) enum CloudEvent { Ready, Failed(String) }
 
 pub(super) struct Bridge {
@@ -153,9 +177,10 @@ mod tests {
 
     #[test]
     fn stop_waits_for_release_and_only_matches_current_task() {
-        let lease = Control::claim("a".into(), false, true).unwrap();
+        let _serial = MIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = Control::claim("main".into(), "a".into(), false, true).unwrap();
         let task = lease.0.clone();
-        assert!(Control::claim("b".into(), false, true).is_err());
+        assert!(Control::claim("main".into(), "b".into(), false, true).is_err());
         assert!(current("b").is_err());
         task.stop.store(true, Ordering::SeqCst);
         assert!(wait_for(&task, false, Duration::ZERO).is_err());
@@ -165,8 +190,36 @@ mod tests {
     }
 
     #[test]
+    fn window_destroy_stops_only_matching_capture_and_wipes_replay_clips() {
+        let _serial = MIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = Control::claim("main".into(), "win-task".into(), true, true).unwrap();
+        let task = lease.0.clone();
+        let owner = capture::Owner {
+            window: "main".into(),
+            task_id: "win-task".into(),
+            case_id: Some("demo".into()),
+            proceeding_id: Some("proc-1".into()),
+            session_id: "s1".into(),
+        };
+        let cap = Arc::new(capture::Capture::new(owner.clone()));
+        let clip_id = cap.remember(Instant::now(), vec![0.1; 1600]).unwrap();
+        let _ = task.capture.set(cap.clone());
+
+        // Closing a popout reader window must NOT interrupt main window recording.
+        shutdown_window("doc-popout-1");
+        assert!(!task.stop.load(Ordering::SeqCst));
+        assert!(cap.audio(&owner, &clip_id).is_some());
+
+        // Closing the recording owner window immediately stops capture and wipes buffered audio.
+        shutdown_window("main");
+        assert!(task.stop.load(Ordering::SeqCst));
+        assert!(cap.audio(&owner, &clip_id).is_none());
+        drop(lease);
+    }
+
+    #[test]
     fn a_live_switch_closes_the_pipe_to_new_audio_without_stopping_input() {
-        let task = Control::new("a".into(), false, true);
+        let task = Control::new("main".into(), "a".into(), false, true);
         let (mut pipe, _, mut output) = Bridge::spawn(&mut Command::new("/bin/cat")).unwrap();
         assert!(pipe.send(&task, b"before-ready").is_err());
         pipe.ready = true;
@@ -185,7 +238,7 @@ mod tests {
 
     #[test]
     fn unavailable_local_model_stops_capture() {
-        let task = Control::new("a".into(), false, false);
+        let task = Control::new("main".into(), "a".into(), false, false);
         task.request_local();
         assert!(task.wants_local() && task.stop.load(Ordering::SeqCst));
         assert!(wait_for(&task, true, Duration::ZERO).is_err());

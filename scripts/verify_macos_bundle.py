@@ -22,7 +22,27 @@ def verify(app: Path, speaker_model=None, *, live=False, models_dir=None, soak=F
     worker = app / "Contents/Resources/resources/asr/folion-speaker"
     if not worker.is_file():
         raise SystemExit("Missing local speaker encoder")
-    subprocess.run(["codesign", "--verify", "--strict", str(worker)], check=True)
+    runtime = worker.parent.resolve()
+    if app.resolve() not in runtime.parents:
+        raise SystemExit("ASR runtime is outside the signed bundle")
+    for binary in ("folion-live", "folion-speaker", "folion-sense", "folion-separate", "folion-whisper", "whisper-cli"):
+        if not (runtime / binary).is_file():
+            raise SystemExit(f"Missing bundled ASR worker {binary}")
+        if str(Path.home()).encode() in (runtime / binary).read_bytes():
+            raise SystemExit(f"Local home directory present in {binary}")
+    for item in sorted(runtime.iterdir()):
+        if not item.is_file():
+            continue
+        subprocess.run(["codesign", "--verify", "--strict", str(item)], check=True)
+        links = subprocess.check_output(["otool", "-L", str(item)], text=True)
+        entries = [line.split(" (compatibility")[0].strip() for line in links.splitlines()[1:]]
+        for entry in entries:
+            if entry.startswith(("/opt/homebrew/", "/usr/local/")):
+                raise SystemExit(f"Unbundled host dependency {entry} in {item.name}")
+            if entry.startswith("@loader_path/"):
+                dep = runtime / entry.removeprefix("@loader_path/")
+                if not dep.is_file():
+                    raise SystemExit(f"Missing bundled @loader_path dependency {dep.name} for {item.name}")
     if speaker_model:
         # Exercise the shipped executable and its packaged libraries without mic access.
         samples = [0.15 * math.sin(i*0.13) for i in range(16000)]
@@ -42,13 +62,6 @@ def verify(app: Path, speaker_model=None, *, live=False, models_dir=None, soak=F
     if live:
         # Load only workers and dynamic libraries from the signed application.
         from check_live_asr import run_replay
-        runtime = worker.parent.resolve()
-        if app.resolve() not in runtime.parents:
-            raise SystemExit("ASR runtime is outside the signed bundle")
-        for binary in ("folion-live", "folion-speaker", "folion-sense", "folion-separate", "folion-whisper", "whisper-cli"):
-            if str(Path.home()).encode() in (runtime / binary).read_bytes():
-                raise SystemExit(f"Local home directory present in {binary}")
-            subprocess.run(["codesign", "--verify", "--strict", str(runtime / binary)], check=True)
         sense_links = subprocess.check_output(["otool", "-L", str(runtime / "folion-sense")], text=True)
         if "@loader_path/libsherpa-onnx-c-api.dylib" not in sense_links:
             raise SystemExit("SenseVoice worker must load the bundled sherpa-onnx library")

@@ -711,7 +711,7 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
         hasResiduals;
       onToast(
         isBlocked
-          ? '已拦截输出：检测到风险或无法自动核查的内嵌附件，未生成脱敏成品'
+          ? '已拦截输出，请查看脱敏复核结果'
           : hasResiduals
           ? `已输出副本（处理 ${res.redactedCount} 处），但检测到未清除残留，禁止直接外发`
           : hasWarning
@@ -1806,7 +1806,7 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
                     <div className="min-w-0 pr-3">
                       <div className="font-semibold">
                         {isBlocked
-                          ? '已拦截输出，未生成脱敏成品（含风险或未核内嵌附件）'
+                          ? '已拦截输出，未生成脱敏副本'
                           : hasResiduals
                           ? `已输出副本（存在未清除残留，禁止直接外发）：${redactResult.outputRelPath}`
                           : `已生成：${redactResult.outputRelPath}`}
@@ -1818,7 +1818,7 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
                       )}
                       <div className="text-[11.5px] tabular">
                         {isBlocked
-                          ? '为避免敏感附件随脱敏副本外发，未写入输出文件，原件及既有文件均未改动。'
+                          ? '原件及既有文件均未改动。'
                           : `不可逆脱敏处理 ${redactResult.redactedCount} 处${
                               redactResult.affectedPages.length > 0
                                 ? `（涉及第 ${redactResult.affectedPages.join('、')} 页）`
@@ -1847,7 +1847,7 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
                     <div className="rounded-[10px] border border-[var(--warning)]/35 bg-[var(--warning-soft)] p-3 text-[12px] text-[var(--warning)]">
                       <div className="font-semibold tabular">
                         {isBlocked
-                          ? '拦截原因：内嵌附件无法可靠自动脱敏，请先人工处理附件原件'
+                          ? '拦截原因'
                           : hasResiduals
                           ? '检测到未自动清除的敏感残留或未核附件，禁止直接外发'
                           : redactResult.unverifiedPages && redactResult.unverifiedPages.length > 0
@@ -1856,7 +1856,8 @@ export const CaseToolkitModal: React.FC<CaseToolkitModalProps> = ({
                       </div>
                       <div className="mt-0.5 text-[11.5px] leading-relaxed">
                         {redactResult.warning ||
-                          '存在扫描/含图片页、元数据/内嵌附件或金额与号码冲突项，请逐项人工复核后再对外发送。'}
+                          redactResult.residualLocations?.join('、') ||
+                          '自动核查未通过，请人工复核。'}
                       </div>
                     </div>
                   )}

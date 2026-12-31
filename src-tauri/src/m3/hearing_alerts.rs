@@ -127,12 +127,22 @@ struct Process {
     socket: PathBuf,
 }
 
+fn cleanup_socket_dir(socket: &Path) {
+    let _ = fs::remove_file(socket);
+    let Some(parent) = socket.parent() else { return; };
+    let is_owned_tmp = parent.parent() == Some(Path::new("/tmp"))
+        && parent.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("folion-"))
+        && fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if is_owned_tmp {
+        let _ = fs::remove_dir_all(parent);
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_file(&self.socket);
-        if let Some(parent) = self.socket.parent() { let _ = fs::remove_dir(parent); }
+        cleanup_socket_dir(&self.socket);
     }
 }
 
@@ -374,6 +384,8 @@ pub(crate) struct Request {
     topic: String,
     history: Vec<String>,
     cites: Vec<KnowledgeSearchHit>,
+    #[serde(default)]
+    self_case_numbers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -420,7 +432,12 @@ fn prompt(q:&Request) -> Result<Value,String> {
     }))
 }
 
+#[cfg(test)]
 fn checked_reply(response:&Value, input:&Value) -> Result<Reply,String> {
+    checked_reply_with_cases(response, input, &[])
+}
+
+fn checked_reply_with_cases(response:&Value, input:&Value, self_case_numbers:&[String]) -> Result<Reply,String> {
     if !model_output::check_stop(response)? || response.get("error").is_some_and(|e| !e.is_null()) {
         return Err("本机推理未完整结束".into());
     }
@@ -428,7 +445,12 @@ fn checked_reply(response:&Value, input:&Value) -> Result<Reply,String> {
     let mut reply:Reply=serde_json::from_str(raw).map_err(|_|"本机建议格式异常")?;
     let known = input["messages"][1]["content"].as_str().unwrap_or_default();
     let numeric = regex::Regex::new(r"[0-9０-９]+(?:[.,，][0-9０-９]+)*[百千万亿年月日号元%％]*|[零〇一二三四五六七八九十百千万亿两]+(?:万元|亿元|元|年|月|日)").unwrap();
-    let known_numbers = numeric.find_iter(known).map(|n| n.as_str()).collect::<std::collections::HashSet<_>>();
+    let facts = model_output::without_own_dockets(known, self_case_numbers);
+    let known_numbers = numeric.find_iter(&facts).map(|n| n.as_str()).collect::<std::collections::HashSet<_>>();
+    let known_rmb: std::collections::HashSet<i64> =
+        hearing_sources::rmb_spans(known).into_iter().map(|(_, v)| v).collect();
+    let known_dates: std::collections::HashSet<chrono::NaiveDate> =
+        hearing_sources::date_spans(known).into_iter().map(|(_, d)| d).collect();
     let location = regex::Regex::new(r"第[0-9０-９零〇一二三四五六七八九十百千万]+[页段条]|https?://|《|【|\[第|证据[一二三四五六七八九十0-9]").unwrap();
     let commitment = regex::Regex::new(
         r"(我方|本人|本方|我们|本代理人|委托人).{0,18}(无异议|没有异议|不持异议|承认|认可|同意|愿意|承诺|放弃|自认|撤回|撤诉|接受|不再主张|承担|不再追究|确认无误)"
@@ -440,13 +462,23 @@ fn checked_reply(response:&Value, input:&Value) -> Result<Reply,String> {
     }
     for s in [&mut reply.advice,&mut reply.question,&mut reply.statement] {
         *s=s.trim().to_owned();
-        let compact:String = s.chars().filter(|c|!c.is_whitespace() && !c.is_control()).collect();
+        let compact = model_output::compact(s);
+        let facts = model_output::without_own_dockets(s, self_case_numbers);
+        let s_rmb = hearing_sources::rmb_spans(&facts);
+        let s_dates = hearing_sources::date_spans(&facts);
+        let unknown_rmb = s_rmb.iter().any(|(r, v)| !known_rmb.contains(v) && !known_numbers.contains(&facts[r.clone()]));
+        let unknown_date = s_dates.iter().any(|(_, d)| !known_dates.contains(d));
+        let unknown_num = numeric.find_iter(&facts).any(|n| {
+            !known_numbers.contains(n.as_str())
+                && !s_rmb.iter().any(|(r, v)| r.start <= n.start() && n.end() <= r.end && known_rmb.contains(v))
+                && !s_dates.iter().any(|(r, d)| r.start <= n.start() && n.end() <= r.end && known_dates.contains(d))
+        });
         if commitment.is_match(&compact) || s.is_empty() || s.chars().count()>110 || s.contains(['\n','\r','<','>']) ||
-            location.is_match(s) || numeric.find_iter(s).any(|n| !known_numbers.contains(n.as_str())) ||
-            ["我方承认","我方认可","我方放弃","我方撤回","构成自认","已自认","我方同意","严重自相矛盾","明显自相矛盾","构成虚假陈述"].iter().any(|t|s.contains(t)) {
+            location.is_match(&compact) || unknown_rmb || unknown_date || unknown_num ||
+            ["我方承认","我方认可","我方放弃","我方撤回","构成自认","已自认","我方同意","严重自相矛盾","明显自相矛盾","构成虚假陈述"].iter().any(|t|compact.contains(t)) {
             return Err("本机建议需要进一步核实".into());
         }
-        model_output::review(s,&[])?;
+        model_output::review(s, self_case_numbers)?;
     }
     Ok(reply)
 }
@@ -472,7 +504,7 @@ pub(crate) async fn infer_hearing_alert(window:tauri::Window, scope:Scope, mut r
         job.check()?;
         let answer = session.send(Some(&body))?;
         job.check()?;
-        let reply=checked_reply(&answer,&body)?;
+        let reply=checked_reply_with_cases(&answer,&body,&request.self_case_numbers)?;
         // A source can change while local generation is in flight.
         if !request.cites.is_empty() {
             let fresh=hearing_sources::sources(&scope.case_id,&request.text)?;
@@ -497,6 +529,7 @@ mod tests {
             our_role:"原告".into(),our_party:"模拟甲方".into(),opposing_party:"模拟乙方".into(),
             role:"opposing".into(),text:"我方收到了30万元，但该款与本案无关。".into(),
             topic:"核对款项性质".into(),history:vec!["对方曾否认收款。".into()],cites:vec![],
+            self_case_numbers:vec![],
         }
     }
     #[test]
@@ -530,6 +563,100 @@ mod tests {
         let mut invalid=request();
         invalid.role="ours".into();
         assert!(prompt(&invalid).is_err());
+    }
+
+    #[test]
+    fn checked_reply_allows_equivalent_rmb_and_dates_without_weakening_guard() {
+        for text in [
+            "三十万元已到账，但这是另一笔业务的款项。",
+            "收到30万货款，但与本案无关。",
+            "银行回单载明金额300,000.00元。",
+        ] {
+            let mut q = request();
+            q.text = text.into();
+            assert!(
+                checked_reply(&response("请明确30万元对应的具体交易。"), &prompt(&q).unwrap()).is_ok(),
+                "equivalent RMB should pass for: {text}"
+            );
+            assert!(
+                checked_reply(&response("请明确35万元对应的具体交易。"), &prompt(&q).unwrap()).is_err(),
+                "mismatched RMB must fail for: {text}"
+            );
+        }
+        for bad_text in ["收到了130万元。", "收到了30万美元。", "交付了30万件货物。"] {
+            let mut q = request();
+            q.text = bad_text.into();
+            assert!(
+                checked_reply(&response("请明确30万元对应的具体交易。"), &prompt(&q).unwrap()).is_err(),
+                "non-equivalent token must fail for: {bad_text}"
+            );
+        }
+        for date_text in ["2025-03-15银行转账已到账。", "二〇二五年三月十五日收到款项。"] {
+            let mut q = request();
+            q.text = date_text.into();
+            assert!(
+                checked_reply(&response("请说明2025年3月15日款项用途。"), &prompt(&q).unwrap()).is_ok(),
+                "equivalent calendar date should pass for: {date_text}"
+            );
+            assert!(
+                checked_reply(&response("请说明2025年3月16日款项用途。"), &prompt(&q).unwrap()).is_err(),
+                "wrong date must fail for: {date_text}"
+            );
+        }
+        let own = "（2026）示01民初88号".to_string();
+        let mut with_own = request();
+        with_own.text = format!("就{own}本案款项，我方已说明。");
+        let own_prompt = prompt(&with_own).unwrap();
+        assert!(checked_reply(&response(&format!("请核对{own}项下付款说明。")), &own_prompt).is_err());
+        assert!(checked_reply_with_cases(&response(&format!("请核对{own}项下付款说明。")), &own_prompt, std::slice::from_ref(&own)).is_ok());
+        // The allowed self docket number must not fail the numeric guard when
+        // the transcript itself never repeated its digits.
+        let without_own_text = request();
+        let prompt_without_own = prompt(&without_own_text).unwrap();
+        assert!(checked_reply(&response(&format!("请核对{own}项下付款说明。")), &prompt_without_own).is_err());
+        assert!(checked_reply_with_cases(
+            &response(&format!("请核对{own}项下付款说明。")),
+            &prompt_without_own,
+            std::slice::from_ref(&own)
+        ).is_ok());
+    }
+
+    #[test]
+    fn docket_digits_do_not_establish_transaction_counts() {
+        let own = ["（2026）示01民初88号".to_owned()];
+        let mut q = request();
+        for text in ["请说明付款情况。", "请说明（2026）示01民初88号的付款情况。"] {
+            q.text = text.into();
+            let input = prompt(&q).unwrap();
+            for invalid in ["请核对2026笔交易。", "请核对（2026）示01民初88号的2026笔交易。",
+                            "请核对（2026）示01民初89号的付款情况。"] {
+                assert!(checked_reply_with_cases(&response(invalid), &input, &own).is_err(), "{invalid}");
+            }
+        }
+        let formatted = "请核对(２０２６) 示01民初88号及（2026）示01民初88号的30万元款项。";
+        assert!(checked_reply_with_cases(&response(formatted), &prompt(&request()).unwrap(), &own).is_ok());
+        q.text = "共2026笔交易。".into();
+        assert!(checked_reply_with_cases(&response("请核对2026笔交易。"), &prompt(&q).unwrap(), &own).is_ok());
+    }
+
+    #[test]
+    fn formatted_source_locations_are_still_unverified() {
+        let input = prompt(&request()).unwrap();
+        for invalid in ["请核对第 七 页。", "请说明证 据 三的来源。", "请核对第**七**段。"] {
+            assert!(checked_reply(&response(invalid), &input).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn process_drop_cleans_non_empty_private_socket_dir() {
+        let dir = PathBuf::from("/tmp").join(format!("folion-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let socket = dir.join("hearing.sock");
+        fs::write(&socket, b"s").unwrap();
+        fs::write(dir.join("llama-cache.tmp"), b"cache").unwrap();
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        drop(Process { child, socket });
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -624,6 +751,7 @@ pub(crate) fn synthetic_concurrent_advice<T>(file:&Path, stream:impl FnOnce() ->
             file_name:"模拟银行回单".into(),rel_path:"模拟银行回单".into(),page:Some(2),para_index:1,
             snippet:"模拟银行回单载明付款人为甲方，收款人为乙方，附言为货款。".into(),
         }],
+        self_case_numbers:vec![],
     };
     let q=prompt(&task).unwrap();
     let (result,ms)=std::thread::scope(|scope| {

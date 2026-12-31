@@ -13,7 +13,7 @@
 
 ## 安装与校验
 
-适用于 macOS 13 及以上的 Apple Silicon Mac。下载 `Folion_1.0.0-beta.5_aarch64.dmg` 和 `SHA256SUMS.txt`，在下载目录运行 `shasum -a 256 -c SHA256SUMS.txt`。确认结果为 `OK` 后退出旧公测版，打开磁盘映像，仅替换“应用程序”中的 `Folion Beta.app`。
+适用于 macOS 13 及以上的 Apple Silicon Mac。下载 `Folion_1.0.0-beta.5_aarch64.dmg` 和 `SHA256SUMS.txt`，在下载目录运行 `shasum -a 256 -c SHA256SUMS.txt`。确认结果为 `OK` 后退出旧公测版，打开磁盘映像，仅替换“应用程序”中的 `Folion Beta.app`（注：从源码本地执行 `npm run tauri:build` 时默认生成文件名为 `Folion Beta_<version>_aarch64.dmg`，发布页资产统一命名为 `Folion_<version>_aarch64.dmg`）。
 
 本版采用临时签名，未经 Apple 公证，macOS 可能阻止启动。安装包不含模型权重。
 

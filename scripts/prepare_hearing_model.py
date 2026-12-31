@@ -25,15 +25,18 @@ def digest(path):
 
 
 def read_part(start, end):
+    expected = end - start + 1
     response = subprocess.run([
         "/usr/bin/curl", "-q", "--silent", "--fail", "--location", "--proto", "=https",
         "--connect-timeout", "12", "--max-time", "90", "--speed-limit", "24000",
-        "--speed-time", "15", "--range", f"{start}-{end}", "--max-filesize", str(end - start + 1),
+        "--speed-time", "15", "--range", f"{start}-{end}", "--max-filesize", str(expected),
         "-w", "%{stderr}%{http_code} %header{content-range}", URL,
     ], capture_output=True)
+    if response.returncode != 0:
+        return b""
     if response.stderr.strip() != f"206 bytes {start}-{end}/{SIZE}".encode():
         return b""
-    if len(response.stdout) > end - start + 1:
+    if len(response.stdout) != expected:
         return b""
     return response.stdout
 

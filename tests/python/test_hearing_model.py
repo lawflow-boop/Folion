@@ -63,3 +63,52 @@ class HearingModelTest(unittest.TestCase):
             model.install()
         self.assertEqual(neighbor.read_text(), "original")
         self.fetch.assert_not_called()
+
+
+class HearingPackagingAndRangeTest(unittest.TestCase):
+    def test_read_part_rejects_nonzero_curl_exit_or_short_body(self):
+        completed = unittest.mock.Mock(
+            returncode=18,
+            stdout=b"short",
+            stderr=f"206 bytes 0-7/{model.SIZE}".encode(),
+        )
+        with patch.object(model.subprocess, "run", return_value=completed):
+            self.assertEqual(model.read_part(0, 7), b"")
+        short_ok = unittest.mock.Mock(
+            returncode=0,
+            stdout=b"7-bytes",
+            stderr=f"206 bytes 0-7/{model.SIZE}".encode(),
+        )
+        with patch.object(model.subprocess, "run", return_value=short_ok):
+            self.assertEqual(model.read_part(0, 7), b"")
+        exact_ok = unittest.mock.Mock(
+            returncode=0,
+            stdout=b"8-bytes!",
+            stderr=f"206 bytes 0-7/{model.SIZE}".encode(),
+        )
+        with patch.object(model.subprocess, "run", return_value=exact_ok):
+            self.assertEqual(model.read_part(0, 7), b"8-bytes!")
+
+    def test_bundled_asr_runtime_has_no_host_homebrew_load_paths(self):
+        import subprocess
+        asr_dir = Path(__file__).resolve().parents[2] / "src-tauri/resources/asr"
+        for item in sorted(asr_dir.iterdir()):
+            if not item.is_file():
+                continue
+            out = subprocess.check_output(["/usr/bin/otool", "-L", str(item)], text=True)
+            lines = [line.split(" (compatibility")[0].strip() for line in out.splitlines()[1:]]
+            is_dylib = item.suffix == ".dylib"
+            load_deps = lines[1:] if is_dylib and lines else lines
+            for dep in load_deps:
+                self.assertFalse(
+                    dep.startswith(("/opt/homebrew/", "/usr/local/")),
+                    f"{item.name} links unbundled host library {dep}",
+                )
+                if dep.startswith("@loader_path/"):
+                    target = asr_dir / dep.removeprefix("@loader_path/")
+                    self.assertTrue(target.is_file(), f"{item.name} missing bundled {target.name}")
+            for header_path in lines:
+                self.assertFalse(
+                    header_path.startswith(("/opt/homebrew/", "/usr/local/")),
+                    f"{item.name} retains host install_name {header_path}",
+                )

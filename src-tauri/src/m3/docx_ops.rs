@@ -566,6 +566,7 @@ pub(crate) fn export_word_draft_to_case_with_options(
         return Err(format!("生成 Word 文件失败: {detail}"));
     }
 
+    let stem = crate::toolkit::visible_output_name(&stem);
     let published = publish_word_version(&staged, &target_dir, &stem);
     let _ = fs::remove_file(&staged);
     let candidate = published?;
@@ -599,6 +600,7 @@ fn publish_word_version(staged: &Path, dir: &Path, stem: &str) -> Result<PathBuf
     Err("Word 工作稿版本编号已用尽".into())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn export_word_draft_to_case(
     case_path: String,
@@ -609,8 +611,34 @@ pub async fn export_word_draft_to_case(
     embedded_images: Option<Vec<EmbeddedDocImage>>,
     timeline_events: Option<Vec<TimelineDocEvent>>,
     target_rel_dir: Option<String>,
+    self_case_numbers: Option<Vec<String>>,
 ) -> Result<GeneratedDocFile, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let own = self_case_numbers.unwrap_or_default();
+        super::model_output::review(&title, &own)?;
+        super::model_output::review(&content, &own)?;
+        if let Some(images) = embedded_images.as_deref() {
+            for img in images {
+                super::model_output::review(&img.caption, &own)?;
+            }
+        }
+        if let Some(events) = timeline_events.as_deref() {
+            for ev in events {
+                super::model_output::review(&ev.date, &own)?;
+                super::model_output::review(&ev.title, &own)?;
+                super::model_output::review(&ev.detail, &own)?;
+                if let Some(party) = ev.party.as_deref() {
+                    super::model_output::review(party, &own)?;
+                }
+                if let Some(src_file) = ev.source_file.as_deref() {
+                    super::model_output::review(src_file, &own)?;
+                }
+                if let Some(base_name) = ev.rel_path.as_deref().and_then(|r| r.rsplit('/').next()) {
+                    super::model_output::review(base_name, &own)?;
+                }
+            }
+        }
+
         let cfg = load_workspace_config_inner();
         let is_interview = doc_style.as_deref() == Some("client_interview");
         let is_timeline = doc_style.as_deref() == Some("timeline");
@@ -670,17 +698,23 @@ pub fn save_draft_to_case(
     } else {
         format!("{}_工作稿", clean_title.trim())
     };
+    let stem = crate::toolkit::visible_output_name(&stem);
     let target_dir = crate::case_subdir(&base, Path::new("1.我方诉辩文件"))?;
-    let mut candidate = target_dir.join(format!("{}.md", stem));
-    let mut counter = 1;
-    while candidate.exists() || candidate.is_symlink() {
-        candidate = target_dir.join(format!("{}-{}.md", stem, counter));
-        counter += 1;
-    }
     use std::io::Write;
-    fs::File::create_new(&candidate).and_then(|mut file| file.write_all(content.as_bytes())).map_err(|e| format!("写入工作稿失败: {e}"))?;
-    Ok(base.join("1.我方诉辩文件").join(candidate.file_name().ok_or("无效工作稿文件名")?)
-        .to_string_lossy().to_string())
+    for version in 0u64.. {
+        let suffix = if version == 0 { String::new() } else { format!("-{version}") };
+        let file_name = format!("{stem}{suffix}.md");
+        let candidate = target_dir.join(&file_name);
+        match fs::File::create_new(&candidate) {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes()).map_err(|e| format!("写入工作稿失败: {e}"))?;
+                return Ok(base.join("1.我方诉辩文件").join(file_name).to_string_lossy().to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("写入工作稿失败: {e}")),
+        }
+    }
+    Err("工作稿版本编号已用尽".into())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -847,6 +881,39 @@ fn apply_docx_redline_edits_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipc_export_word_draft_enforces_citation_review_gate() {
+        let root = app_support_dir().unwrap().join(format!("ipc-citation-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("1.我方诉辩文件")).unwrap();
+        let blocked = tauri::async_runtime::block_on(export_word_draft_to_case(
+            root.to_string_lossy().to_string(),
+            "代理词初稿".into(),
+            "依据（2099）示民初999号判决及《虚构示例法》第十条，请求支持诉请。".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(blocked.is_err(), "unverified external citations must be blocked on IPC export");
+
+        // Own case number is permitted when supplied in self_case_numbers.
+        let allowed_own = tauri::async_runtime::block_on(export_word_draft_to_case(
+            root.to_string_lossy().to_string(),
+            "代理词初稿".into(),
+            "就本案（2026）示01民初88号合同履行事实说明如下。".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["(2026)示01民初88号".into()]),
+        ));
+        assert!(allowed_own.is_ok(), "self case number must pass IPC export gate: {allowed_own:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn export_word_draft_succeeds_for_long_case_name_and_repeated_exports() {
@@ -1071,6 +1138,20 @@ mod redline_regressions {
         std::os::unix::fs::symlink(protected.join("示例.docx"), root.join("alias.docx")).unwrap();
         let result = apply_docx_redline_edits_inner(root.join("alias.docx").display().to_string(), vec![], String::new());
         assert!(result.unwrap_err().contains("链接"));
+    }
+}
+
+#[test]
+fn leading_dot_drafts_remain_visible_in_case_tree() {
+    let root = app_support_dir().unwrap().join("visible-drafts");
+    fs::create_dir_all(&root).unwrap();
+    let case = root.to_str().unwrap();
+    let word = export_word_draft_to_case_inner(case, &[], ".示例", "正文", None, None).unwrap();
+    let md = save_draft_to_case(case.into(), ".示例".into(), "正文".into()).unwrap();
+    for output in [word.path, md] {
+        let path = Path::new(&output);
+        assert!(path.is_file());
+        assert!(!path.file_name().unwrap().to_string_lossy().starts_with('.'));
     }
 }
 

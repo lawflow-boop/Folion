@@ -1,5 +1,5 @@
 import { copyText } from '../lib/clipboard';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ExternalLink,
   Loader2,
@@ -38,10 +38,25 @@ export const PopoutViewer: React.FC = () => {
   const [binary, setBinary] = useState<BinaryPreviewData | null>(null);
   const [annotations, setAnnotations] = useState<AnnotationItem[]>([]);
   const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | undefined>(undefined);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(null), 2200);
+    if (toastTimerRef.current !== undefined) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = undefined;
+      setToast(null);
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== undefined) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   // Apply user's saved theme & accent
@@ -116,6 +131,27 @@ export const PopoutViewer: React.FC = () => {
 
   const fileAnnos = annotations.filter(a => !a.linkPending && (a.fileIdentity
     ? a.fileIdentity === fileIdentity : a.filePath === filePath));
+  const caseRoot = originalPath.endsWith('/' + relative)
+    ? originalPath.slice(0, -relative.length - 1)
+    : '';
+  const handleExportAnnotatedPdf = useCallback(async () => {
+    if (!caseRoot) {
+      showToast('无法定位所属案件目录，请返回主窗口导出');
+      return;
+    }
+    try {
+      const target = await locate();
+      const res = await backend.exportAnnotatedPdf({
+        casePath: caseRoot,
+        sourcePath: target.filePath,
+        annotations: fileAnnos,
+        previewDigest: binary?.previewDigest,
+      });
+      showToast(`已导出带批注 PDF（写入 ${res.writtenCount} 处）：${res.outputRelPath}`);
+    } catch (e) {
+      showToast(`导出批注版失败：${String(e)}`);
+    }
+  }, [caseRoot, locate, fileAnnos, binary?.previewDigest, showToast]);
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
   const isPdf = binary?.mime === 'application/pdf';
   const isDocx =
@@ -193,6 +229,9 @@ export const PopoutViewer: React.FC = () => {
             fileName={fileName}
             dataUrl={binary.dataUrl}
             annotations={fileAnnos}
+            onExportAnnotatedPdf={
+              isTauri() && caseRoot ? () => void handleExportAnnotatedPdf() : undefined
+            }
             onAddAnnotation={handleAddAnnotation}
             onAskPiWithQuote={() => showToast('请在主窗口阅卷区选文向助手提问')}
             onCopyWithCitation={handleCopyWithCitation}
